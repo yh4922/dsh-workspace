@@ -702,7 +702,14 @@ export function remotePromptText(binding: RemoteBinding | undefined, hostLabel: 
   ].join('\n')
 }
 
-/** 本机没有内置 bash（Windows 上只有 pwsh）时的远程 bash 定义，契约与内置 bash 的前台结果一致。 */
+/**
+ * 本机没有内置 bash 时的远程 bash 定义，契约与内置 bash 一致。
+ *
+ * **Windows 上这条分支是常态，不是兜底**：dsh-base 把内置 bash 按平台禁用了
+ * （`tool-bash.disabled: !!js process.platform === 'win32'`），只剩 pwsh。
+ * 所以这里声明的 schema 就是模型实际看到的那个 —— 后台参数必须在这里写全，
+ * 否则 run_in_background 会被参数校验直接拒绝（「工具本身声明不可用」）。
+ */
 function remoteBashDefinition(binding: RemoteBinding, env: RemoteToolEnv, guard: (b: RemoteBinding, e: ToolExec) => void | Promise<void>): unknown {
   return {
     name: 'bash',
@@ -716,34 +723,53 @@ function remoteBashDefinition(binding: RemoteBinding, env: RemoteToolEnv, guard:
         description: 'Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI).'
       },
       timeoutMs: { type: 'number', description: 'Timeout in milliseconds. Defaults to 120000, capped at 600000; the command is killed on expiry.' },
-      workdir: { type: 'string', description: 'Working directory for this command. Defaults to the workspace root; a relative path is resolved against it.' }
+      workdir: { type: 'string', description: 'Working directory for this command. Defaults to the workspace root; a relative path is resolved against it.' },
+      run_in_background: {
+        type: 'boolean',
+        description: 'Run in the background and return a job id immediately (collect with job_output, stop with job_kill). No timeout applies.'
+      }
     },
     output: {
+      // 两个分支：后台只有 kind / jobId / cwd（与宿主内置 bash 的 background 结果同形），
+      // 前台是完整的执行结果。additionalProperties: false 要求分支各自列全，不能混在一起。
       schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          kind: { type: 'string', required: true, const: 'foreground' },
-          // 与 DSH 0.2.1 起内置 bash 的前台结果一致（issue #14）；本定义由插件自己声明，不受宿主版本影响。
-          cwd: { type: 'string', required: true },
-          exitCode: { required: true, oneOf: [{ type: 'integer' }, { type: 'null' }] },
-          signal: { required: true, oneOf: [{ type: 'string' }, { type: 'null' }] },
-          timedOut: { type: 'boolean', required: true },
-          aborted: { type: 'boolean', required: true },
-          timeoutMs: { type: 'number', required: true },
-          stdout: {
+        oneOf: [
+          {
             type: 'object',
             additionalProperties: false,
-            required: true,
-            properties: { text: { type: 'string', required: true }, truncated: { type: 'boolean', required: true } }
+            properties: {
+              kind: { type: 'string', required: true, const: 'background' },
+              jobId: { type: 'string', required: true },
+              cwd: { type: 'string', required: true }
+            }
           },
-          stderr: {
+          {
             type: 'object',
             additionalProperties: false,
-            required: true,
-            properties: { text: { type: 'string', required: true }, truncated: { type: 'boolean', required: true } }
+            properties: {
+              kind: { type: 'string', required: true, const: 'foreground' },
+              // 与 DSH 0.2.1 起内置 bash 的前台结果一致（issue #14）；本定义由插件自己声明，不受宿主版本影响。
+              cwd: { type: 'string', required: true },
+              exitCode: { required: true, oneOf: [{ type: 'integer' }, { type: 'null' }] },
+              signal: { required: true, oneOf: [{ type: 'string' }, { type: 'null' }] },
+              timedOut: { type: 'boolean', required: true },
+              aborted: { type: 'boolean', required: true },
+              timeoutMs: { type: 'number', required: true },
+              stdout: {
+                type: 'object',
+                additionalProperties: false,
+                required: true,
+                properties: { text: { type: 'string', required: true }, truncated: { type: 'boolean', required: true } }
+              },
+              stderr: {
+                type: 'object',
+                additionalProperties: false,
+                required: true,
+                properties: { text: { type: 'string', required: true }, truncated: { type: 'boolean', required: true } }
+              }
+            }
           }
-        }
+        ]
       },
       render: (_args: unknown, value: BashResult) => [{ type: 'text', text: renderBash(value) }]
     },

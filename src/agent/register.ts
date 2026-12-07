@@ -27,12 +27,13 @@ import {
   remoteRead,
   remoteWrite,
   renderBash,
-  type BashValue,
+  type BashResult,
   type ReadCaps,
   type RemoteToolEnv,
   type ToolExec
 } from './remote-tools.js'
 import { UPLOAD_TOOL_NAME, uploadToolDefinition, type UploadDeps } from './upload-tool.js'
+import type { JobRegistryLike } from './remote-jobs.js'
 import type { AttachmentService } from './upload-source.js'
 import { createRemotePresent, type PresentExec, type TurnBoundarySource } from './present-tool.js'
 import { openToolDefinition, type OpenToolDeps } from './open-tool.js'
@@ -54,7 +55,11 @@ interface AgentLike {
   ctx: {
     inject(
       deps: string[],
-      callback: (c: { tools: ScopedTools; on?: (event: string, listener: (...args: never[]) => unknown) => () => void }) => void
+      callback: (c: {
+        tools: ScopedTools
+        on?: (event: string, listener: (...args: never[]) => unknown) => () => void
+        get?: (name: string) => unknown
+      }) => void
     ): { dispose(): unknown }
   }
   session: { id?: string; header: { cwd?: string } }
@@ -147,7 +152,9 @@ export function bashOutputAcceptsCwd(builtin: ToolDefinitionLike | undefined): b
 }
 
 /** 按宿主 schema 裁剪远程 bash 的前台结果：宿主不接受 cwd 时去掉它（其余字段两代宿主一致）。 */
-export function adaptBashValue(value: BashValue, keepCwd: boolean): BashValue {
+export function adaptBashValue(value: BashResult, keepCwd: boolean): BashResult {
+  // 后台结果必须原样透传：宿主 schema 的 background 分支只有 kind / jobId / cwd。
+  if (value.kind === 'background') return value
   if (keepCwd) return value
   const { cwd: _cwd, ...rest } = value
   return rest
@@ -215,11 +222,12 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
     return resolved?.mode
   }
 
-  const envFor = (binding: RemoteBinding, caps: ReadCaps): RemoteToolEnv => ({
+  const envFor = (binding: RemoteBinding, caps: ReadCaps, jobs?: JobRegistryLike): RemoteToolEnv => ({
     binding,
     backend: backendFor(binding),
     preimages: deps.preimages,
     caps,
+    ...(jobs === undefined ? {} : { jobs }),
     sandboxMode,
     observe: (target, observation, exec) => c.emit('fs/observed', target, observation, exec),
     intent: async (event, target, exec) =>
@@ -422,7 +430,9 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
        * 所以先用登记值，探测完成后原地更新 —— env 与 present 持有的是同一个对象。
        */
       const view: RemoteBinding = { ...binding, remotePath: execRootOf(binding) }
-      const env = envFor(view, caps)
+      // ctx.jobs 由 @deepseek-ai/dsh-jobs-local 提供（dsh-base 默认装配）；没装时后台执行保持不可用。
+      const jobs = c.get('jobs') as JobRegistryLike | undefined
+      const env = envFor(view, caps, jobs)
       let rooting: Promise<void> | undefined
       /** 每次工具执行前等 exec 根确定；失败（主机离线等）不阻断，下次调用再试。 */
       const ensureRoot = (): Promise<void> => {
@@ -735,7 +745,7 @@ function remoteBashDefinition(binding: RemoteBinding, env: RemoteToolEnv, guard:
           }
         }
       },
-      render: (_args: unknown, value: BashValue) => [{ type: 'text', text: renderBash(value) }]
+      render: (_args: unknown, value: BashResult) => [{ type: 'text', text: renderBash(value) }]
     },
     async execute(args: unknown, exec: unknown) {
       await guard(binding, exec as ToolExec)

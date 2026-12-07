@@ -14,7 +14,14 @@ import { createRuntime, DEFAULT_CONFIG, type WorkspaceRuntime } from '../runtime
 import { shellQuote } from '../terminal/ssh-shell.js'
 import { SshAgentBackend } from './backend.js'
 import { PreimageStore } from './preimages.js'
-import { remoteBash, remoteEdit, remoteGlob, remoteGrep, remoteRead, remoteWrite, renderBash, type RemoteToolEnv, type ToolExec } from './remote-tools.js'
+import { remoteBash, remoteEdit, remoteGlob, remoteGrep, remoteRead, remoteWrite, renderBash, type BashValue, type RemoteToolEnv, type ToolExec } from './remote-tools.js'
+
+/** 这些用例全部走前台：断言前收窄类型（后台分支没有 stdout / timedOut）。 */
+async function bashForeground(env: RemoteToolEnv, args: Parameters<typeof remoteBash>[1], exec: ToolExec): Promise<BashValue> {
+  const value = await remoteBash(env, args, exec)
+  if (value.kind !== 'foreground') throw new Error(`expected a foreground result, got ${value.kind}`)
+  return value
+}
 
 const enabled = process.env.DSHWS_IT === '1' && (process.env.DSHWS_DIRECT ?? '') !== ''
 const TMP_PATTERN = /^\/tmp\/dshws-it\.[A-Za-z0-9]+$/
@@ -80,7 +87,7 @@ describe.runIf(enabled)('远程 Agent 工具真机', () => {
   it('edit：唯一替换，保留 CRLF 与权限位', async () => {
     await remoteBash(env, { command: "printf 'a=1\\r\\nb=2\\r\\n' > crlf.sh && chmod 750 crlf.sh", description: 'Prepare fixture' }, exec)
     await remoteEdit(env, { file_path: 'crlf.sh', old_string: 'b=2', new_string: 'b=3' }, exec)
-    const check = await remoteBash(env, { command: "od -c crlf.sh | head -2; stat -c %a crlf.sh", description: 'Inspect file' }, exec)
+    const check = await bashForeground(env, { command: "od -c crlf.sh | head -2; stat -c %a crlf.sh", description: 'Inspect file' }, exec)
     expect(check.stdout.text).toContain('b   =   3  \\r  \\n')
     expect(check.stdout.text.trim().endsWith('750')).toBe(true)
   })
@@ -113,13 +120,13 @@ describe.runIf(enabled)('远程 Agent 工具真机', () => {
   })
 
   it('bash：工作目录、退出码、stderr、超时', async () => {
-    const pwd = await remoteBash(env, { command: 'pwd', description: 'Print cwd', workdir: 'src' }, exec)
+    const pwd = await bashForeground(env, { command: 'pwd', description: 'Print cwd', workdir: 'src' }, exec)
     expect(pwd.stdout.text.trim()).toBe(`${root}/src`)
-    const fail = await remoteBash(env, { command: 'echo out; echo err >&2; exit 7', description: 'Fail on purpose' }, exec)
+    const fail = await bashForeground(env, { command: 'echo out; echo err >&2; exit 7', description: 'Fail on purpose' }, exec)
     expect(renderBash(fail)).toBe('out\n[stderr]\nerr\n[exit code: 7]')
-    const slow = await remoteBash(env, { command: 'sleep 5', description: 'Sleep', timeoutMs: 800 }, exec)
+    const slow = await bashForeground(env, { command: 'sleep 5', description: 'Sleep', timeoutMs: 800 }, exec)
     expect(slow.timedOut).toBe(true)
-    await expect(remoteBash(env, { command: 'true', description: 'x', workdir: 'nope' }, exec)).resolves.toMatchObject({ exitCode: 1 })
+    await expect(bashForeground(env, { command: 'true', description: 'x', workdir: 'nope' }, exec)).resolves.toMatchObject({ exitCode: 1 })
   })
 
   it('pre-image：会话内第一次改动前的内容被存档', () => {

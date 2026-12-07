@@ -14,6 +14,7 @@ import path from 'node:path'
 import type { AgentBackend, RemoteStat, RunResult } from './backend.js'
 import { sq, versionOf } from './backend.js'
 import type { PreimageStore } from './preimages.js'
+import { REMOTE_JOB_DIR, startRemoteJob, type JobRegistryLike } from './remote-jobs.js'
 import { relativeToRoot, toRemotePath, type RemoteBinding } from '../workspace/bindings.js'
 
 // ------------------------------------------------------------------ 环境
@@ -21,6 +22,9 @@ import { relativeToRoot, toRemotePath, type RemoteBinding } from '../workspace/b
 export interface ToolExec {
   agent?: { session: { id?: string; header: { cwd?: string } } }
   signal: AbortSignal
+  /** 本次工具调用身份（宿主 ToolExecution 上有；拿不到时不带，只影响生命周期事件的溯源）。 */
+  callId?: string
+  rootCallId?: string
 }
 
 export interface FsTarget {
@@ -32,6 +36,11 @@ export interface RemoteToolEnv {
   binding: RemoteBinding
   backend: AgentBackend
   preimages: PreimageStore
+  /**
+   * 宿主后台任务注册表（ctx.jobs）。没有装载 jobs / tool-jobs 插件时为 undefined，
+   * 此时 run_in_background 仍然拒绝并给出提示，行为与以前一致。
+   */
+  jobs?: JobRegistryLike
   /** 广播观察结果（fs/observed）。 */
   observe(target: FsTarget, observation: { kind: 'present'; version: string } | { kind: 'absent' }, exec: ToolExec): void
   /** 取写 / 改意图（fs/write-intent、fs/edit-intent）；没有策略插件时返回 undefined。 */
@@ -561,18 +570,32 @@ export interface BashValue {
   stderr: { text: string; truncated: boolean }
 }
 
-export async function remoteBash(env: RemoteToolEnv, args: BashArgs, exec: ToolExec): Promise<BashValue> {
+/**
+ * 后台执行的结果：与宿主内置 bash 的 `run_in_background` 同形（kind + jobId + cwd）。
+ *
+ * 只保留这三个字段 —— 包装内置定义时输出要过宿主的 output schema，多一个字段就可能
+ * 被 additionalProperties 拒绝。远端日志路径因此只出现在渲染文本里（模型照样能 read 它）。
+ */
+export interface BashBackgroundValue {
+  kind: 'background'
+  jobId: string
+  cwd: string
+}
+
+export type BashResult = BashValue | BashBackgroundValue
+
+/** 前台结果收窄（后台分支没有 exitCode / stdout 这些字段）。 */
+export function isForegroundBash(value: BashResult): value is BashValue {
+  return value.kind === 'foreground'
+}
+
+export async function remoteBash(env: RemoteToolEnv, args: BashArgs, exec: ToolExec): Promise<BashResult> {
   if (typeof args.command !== 'string' || args.command.trim().length === 0) throw new Error('invalid command: expected a non-empty string')
   if (typeof args.description !== 'string' || args.description.trim().length === 0) {
     throw new Error('invalid description: expected a non-empty string')
   }
   if (args.timeoutMs !== undefined && (!Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)) {
     throw new Error(`invalid timeoutMs: expected a positive number, got ${JSON.stringify(args.timeoutMs)}`)
-  }
-  if (args.run_in_background === true) {
-    throw new Error(
-      'run_in_background is not supported in remote workspaces yet; start the command with `nohup <cmd> > /tmp/<name>.log 2>&1 &` and read the log file instead'
-    )
   }
   if (args.sandbox_permissions !== undefined) {
     throw new Error('sandbox escalation is not available in remote workspaces; the remote host enforces its own permissions')
@@ -581,8 +604,26 @@ export async function remoteBash(env: RemoteToolEnv, args: BashArgs, exec: ToolE
   if ((await env.sandboxMode(exec)) === 'read-only') {
     throw new Error('[sandbox: file access denied under read-only mode] remote commands cannot be sandboxed, so bash is disabled in read-only mode')
   }
-  const timeoutMs = Math.min(args.timeoutMs ?? BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS)
   const cwd = args.workdir === undefined ? env.binding.remotePath : resolvePath(env, args.workdir)
+  if (args.run_in_background === true) {
+    if (env.jobs === undefined) {
+      throw new Error(
+        'run_in_background is unavailable: this profile does not compose @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs; start the command with `nohup <cmd> > /tmp/<name>.log 2>&1 &` and read the log file instead'
+      )
+    }
+    // registry.start() 自己会检查并发上限并抛 JobError —— 原样透传，让模型知道该先 job_kill。
+    const jobId = startRemoteJob(env.jobs, {
+      backend: env.backend,
+      cwd,
+      command: args.command,
+      ...(exec.agent?.session.id === undefined ? {} : { owner: exec.agent.session.id }),
+      ...(exec.callId === undefined || exec.rootCallId === undefined
+        ? {}
+        : { toolCall: { callId: exec.callId, rootCallId: exec.rootCallId } })
+    })
+    return { kind: 'background', jobId, cwd }
+  }
+  const timeoutMs = Math.min(args.timeoutMs ?? BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS)
   const run = await env.backend.run(args.command, { cwd, timeoutMs, maxBytes: BASH_MAX_OUTPUT_BYTES, signal: exec.signal })
   if (run.aborted) throw new Error('aborted')
   const missing = workdirMissingHint(run, cwd)
@@ -603,7 +644,17 @@ export async function remoteBash(env: RemoteToolEnv, args: BashArgs, exec: ToolE
  * 与内置 bash 的 renderResult 相同的文本（本机没有内置 bash —— 如 Windows 只有 pwsh —— 时，
  * 远程 bash 用自己的定义，渲染仍保持一致）。
  */
-export function renderBash(value: BashValue): string {
+export function renderBash(value: BashResult): string {
+  if (value.kind === 'background') {
+    // jobId 必须原样出现：模型要靠它调 job_output / job_kill。日志路径也给出，
+    // 这样它能直接用 read 看完整输出（job_output 只回增量）。
+    return (
+      `Command running in background with ID: ${value.jobId}\n` +
+      `Output is being written to ${REMOTE_JOB_DIR}/${value.jobId}.log\n` +
+      `Use job_output with job_id "${value.jobId}" to read incremental output, or job_kill to stop it. ` +
+      `A completion notice arrives when it finishes.`
+    )
+  }
   const streamText = (s: { text: string; truncated: boolean }): string =>
     s.truncated ? `${s.text}\n[output truncated; full output: (unavailable)]` : s.text
   const out = streamText(value.stdout)

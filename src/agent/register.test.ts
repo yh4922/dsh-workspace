@@ -462,6 +462,27 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
     expect(s.tools.schemas(remote as never).map((t: { name: string }) => t.name)).not.toContain('pwsh')
   })
 
+  it('没有内置 bash（Windows）时，插件自声明的 bash 必须暴露 run_in_background', async () => {
+    // Windows 上 dsh-base 禁用了内置 bash（tool-bash.disabled: platform === 'win32'），
+    // 模型看到的就是插件自己声明的定义。这里漏了 run_in_background，后台执行会被参数校验直接拒绝。
+    const s = await setup({ withBash: false })
+    const remote = s.makeAgent(s.binding.localPath, 'remote-bg')
+    await s.created(remote)
+    // schemas() 只投影 name / description / parameters，看不到 output —— 用 get(name, scope) 拿完整定义
+    const bash = (s.tools as unknown as { get(name: string, scope: unknown): unknown }).get('bash', remote) as
+      | { parameters: { properties?: Record<string, unknown>; required?: string[] }; output?: { schema?: unknown } }
+      | undefined
+    expect(bash, 'bash 应当已注册').toBeDefined()
+    expect(Object.keys(bash!.parameters.properties ?? {})).toContain('run_in_background')
+    expect(bash!.parameters.required ?? []).not.toContain('run_in_background')
+    // 输出 schema 必须是 oneOf（background / foreground），且 background 分支只认 kind + jobId + cwd
+    const schema = bash!.output?.schema as { oneOf?: Array<{ properties?: Record<string, { const?: unknown }> }> } | undefined
+    expect(Array.isArray(schema?.oneOf)).toBe(true)
+    const bg = schema!.oneOf!.find((b) => b.properties?.kind?.const === 'background')
+    expect(bg).toBeDefined()
+    expect(Object.keys(bg!.properties ?? {}).sort()).toEqual(['cwd', 'jobId', 'kind'])
+  })
+
   it('接管日志列出实际接管的工具（便于在「连接日志」里核对）', async () => {
     const s = await setup({ withBash: false })
     await s.created(s.makeAgent(s.binding.localPath, 'remote-log'))

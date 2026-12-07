@@ -60,6 +60,12 @@ export function sq(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/**
+ * 超时/取消后等远端 `timeout` 自己到期关闭通道的宽限时间。到点仍没有 close 事件就强制
+ * 关闭通道并结算 Promise —— 通道假死时 close 可能永远不来，那会让工具一直转圈。
+ */
+const CLOSE_GRACE_MS = 5_000
+
 // ------------------------------------------------------------------ SSH 实现
 
 interface ExecStream {
@@ -170,9 +176,15 @@ export class SshAgentBackend implements AgentBackend {
     const connection = await this.rt.pool.acquire(this.hostId, 'agent', () => this.rt.resolveHost(this.hostId))
     // 登录 shell（加载 PATH 等环境），优先 bash，精简系统退回 sh。
     // 工作目录不存在时明确报错，而不是在家目录里执行（那可能在错误的地方改文件）。
+    //
+    // 期限交给远端的 coreutils `timeout`：SSH 的 "signal" 通道请求 OpenSSH 服务端不支持，
+    // 而关闭通道又不会给没有控制终端的进程发 SIGHUP —— 命令会变成孤儿继续跑。也就是说
+    // 客户端侧无论如何都杀不掉它，只有内核的定时器能保证它到点退出。
+    const seconds = Math.max(1, Math.ceil(options.timeoutMs / 1000))
     const script =
       `cd ${sq(options.cwd)} 2>/dev/null || { echo "workdir not found: ${options.cwd.replace(/["\\$`]/g, '')}" >&2; exit 1; }; ` +
-      `if command -v bash >/dev/null 2>&1; then exec bash -lc ${sq(command)}; else exec sh -lc ${sq(command)}; fi`
+      `if command -v bash >/dev/null 2>&1; then SH=bash; else SH=sh; fi; ` +
+      `if command -v timeout >/dev/null 2>&1; then exec timeout -k 2 ${seconds} "$SH" -lc ${sq(command)}; else exec "$SH" -lc ${sq(command)}; fi`
     return await new Promise<RunResult>((resolve, reject) => {
       connection.raw().exec(script, {}, (err, rawStream) => {
         if (err !== null && err !== undefined) {
@@ -185,18 +197,43 @@ export class SshAgentBackend implements AgentBackend {
         let timedOut = false
         let aborted = false
         let settled = false
+        let graceTimer: ReturnType<typeof setTimeout> | undefined
+        const settle = (code: number | null, signal: string | null): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          if (graceTimer !== undefined) clearTimeout(graceTimer)
+          options.signal?.removeEventListener('abort', onAbort)
+          resolve({
+            stdout: out.text(),
+            stderr: errOut.text(),
+            stdoutTruncated: out.truncated,
+            stderrTruncated: errOut.truncated,
+            code: timedOut || aborted ? null : typeof code === 'number' ? code : null,
+            signal: timedOut || aborted ? null : signal,
+            timedOut,
+            aborted
+          })
+        }
         const stop = (): void => {
-          // 先发信号杀进程（OpenSSH 支持时生效），再关通道。
+          if (graceTimer !== undefined) return
+          // 先发信号杀进程（服务端支持时生效），再等远端 timeout 自己到期关闭通道 ——
+          // 抢在它前面关会丢掉命令最后的输出与真实退出码（timeout 用 124 表示超时）。
           try {
             stream.signal?.('KILL')
           } catch {
             /* 服务端不支持信号 */
           }
-          try {
-            stream.close()
-          } catch {
-            /* 已关闭 */
-          }
+          graceTimer = setTimeout(() => {
+            try {
+              stream.close()
+            } catch {
+              /* 已关闭 */
+            }
+            // 通道的 close 事件可能永远不来（连接假死、进程已不可达）：兜底结算，
+            // 否则这个 Promise 永远不 settle，工具会一直转圈。
+            settle(null, null)
+          }, CLOSE_GRACE_MS)
         }
         const timer = setTimeout(() => {
           timedOut = true
@@ -212,20 +249,7 @@ export class SshAgentBackend implements AgentBackend {
         stream.on('data', (chunk: Buffer) => out.push(chunk))
         stream.stderr.on('data', (chunk: Buffer) => errOut.push(chunk))
         stream.on('close', (code: number | null, signal?: string | null) => {
-          if (settled) return
-          settled = true
-          clearTimeout(timer)
-          options.signal?.removeEventListener('abort', onAbort)
-          resolve({
-            stdout: out.text(),
-            stderr: errOut.text(),
-            stdoutTruncated: out.truncated,
-            stderrTruncated: errOut.truncated,
-            code: timedOut || aborted ? null : typeof code === 'number' ? code : null,
-            signal: timedOut || aborted ? null : (signal ?? null),
-            timedOut,
-            aborted
-          })
+          settle(code, signal ?? null)
         })
       })
     })

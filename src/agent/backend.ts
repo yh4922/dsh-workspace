@@ -181,11 +181,16 @@ export class SshAgentBackend implements AgentBackend {
     // 而关闭通道又不会给没有控制终端的进程发 SIGHUP —— 命令会变成孤儿继续跑。也就是说
     // 客户端侧无论如何都杀不掉它，只有内核的定时器能保证它到点退出。
     const seconds = Math.max(1, Math.ceil(options.timeoutMs / 1000))
+    // 取消时要在远端把这条命令找出来杀掉，所以 argv 里必须有一个每次唯一的标记。
+    // 用 `: <标记>;` 前缀注入（`:` 是 shell 内建的空操作，不改变退出码，也不占用 $0），
+    // 标记因此出现在 timeout 与 bash 两条 argv 里，ps / pgrep -f 都能看到。
+    const marker = `dshws-run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
     const script =
       `cd ${sq(options.cwd)} 2>/dev/null || { echo "workdir not found: ${options.cwd.replace(/["\\$`]/g, '')}" >&2; exit 1; }; ` +
       `if command -v bash >/dev/null 2>&1; then SH=bash; else SH=sh; fi; ` +
-      `if command -v timeout >/dev/null 2>&1; then exec timeout -k 2 ${seconds} "$SH" -lc ${sq(command)}; else exec "$SH" -lc ${sq(command)}; fi`
+      `if command -v timeout >/dev/null 2>&1; then exec timeout -k 2 ${seconds} "$SH" -lc ${sq(`: ${marker}; ${command}`)}; else exec "$SH" -lc ${sq(`: ${marker}; ${command}`)}; fi`
     return await new Promise<RunResult>((resolve, reject) => {
+      const startedAt = Date.now()
       connection.raw().exec(script, {}, (err, rawStream) => {
         if (err !== null && err !== undefined) {
           reject(err)
@@ -204,6 +209,14 @@ export class SshAgentBackend implements AgentBackend {
           clearTimeout(timer)
           if (graceTimer !== undefined) clearTimeout(graceTimer)
           options.signal?.removeEventListener('abort', onAbort)
+          // 远端的 coreutils timeout 到点会自己退出并给出 124。期限向上取整到秒后，
+          // 远端与客户端的定时器常常落在同一瞬间，远端经常先赢 —— 这时 close 事件的 code
+          // 已经是 124，不能因为本地标志没置上就把它当成普通的「退出码 124」，
+          // 否则 glob / grep 的超时会静默降级成「搜索成功但结果不全」。
+          //
+          // 时间闸门用来排除「命令自己 exit 124」：远端 timeout 最早也要到 timeoutMs 之后
+          // 才可能触发，所以只有已经越过期限的 124 才是真的超时。
+          if (!timedOut && !aborted && code === 124 && Date.now() - startedAt >= options.timeoutMs) timedOut = true
           resolve({
             stdout: out.text(),
             stderr: errOut.text(),
@@ -214,6 +227,27 @@ export class SshAgentBackend implements AgentBackend {
             timedOut,
             aborted
           })
+        }
+        /**
+         * 取消时在远端把这条命令杀掉。
+         *
+         * 不能等它：`signal('KILL')` 是 OpenSSH 不实现的空操作，关闭通道也不会给无控制终端的
+         * 进程发 SIGHUP，而远端 timeout 只知道「总期限」，不知道用户取消了。所以另开一条 exec
+         * 发一条 pkill 过去 —— 发出去就不再等它（它自己也是一条短命命令），命令在远端被信号
+         * 终止，通道随后关闭，调用方的 Promise 照常按 close 事件结算。
+         *
+         * 匹配串首字符写成 `[d]`：pkill 的 -f 会匹配到承载它的这条 shell 的 argv，若用明文，
+         * 它会把自己（以及紧随其后的 -KILL）一起杀掉。
+         */
+        const killRemote = (): void => {
+          const pattern = marker.replace(/^d/, '[d]')
+          try {
+            connection.raw().exec(`pkill -TERM -f -- ${sq(pattern)} >/dev/null 2>&1; sleep 1; pkill -KILL -f -- ${sq(pattern)} >/dev/null 2>&1`, {}, () => {
+              /* 尽力而为：连接已断或服务端拒绝都不影响本地结算 */
+            })
+          } catch {
+            /* 连接已不可用 */
+          }
         }
         const stop = (): void => {
           if (graceTimer !== undefined) return
@@ -241,6 +275,9 @@ export class SshAgentBackend implements AgentBackend {
         }, options.timeoutMs)
         const onAbort = (): void => {
           aborted = true
+          // 取消与超时不同：远端没有自己的「取消」期限，只能由客户端过去把它杀掉。
+          // 异步发出、不等待，避免把调用方多挂一秒。
+          killRemote()
           stop()
         }
         options.signal?.addEventListener('abort', onAbort, { once: true })

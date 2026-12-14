@@ -8,6 +8,19 @@
 - 修复：DSH 0.3.0 下「远程访问」报「宿主未提供浏览器登录接口（connection.authenticatedUrl）」，代理换不到宿主登录 cookie。0.3.0 把 `authenticatedUrl()` 从 `connection` 服务收进 host-authentication-token 插件内部，只经同步事件 `webserver/entry-url` 发布带启动 token 的入口地址；现在先取旧接口，取不到时以 `webServer` 为 this 派发该事件，只认与上游同源同路径、恰好带一个 token 的入口（与宿主 remote-connection 的取法一致）。cookie 名与 `GET /?token=` 换取流程未变（`src/index.ts` 的 `hostTokenUrl`）。
 - 新增：Agent 工具 `create_workspace` / `list_workspaces`，本机会话与远程会话都可用（「侧边栏 → Agent 工作区工具」开关，默认开）。`create_workspace` 可创建本机工作区（DSH 所在本机的绝对路径）或远程工作区（只能引用保险箱里已保存的主机，按 id / 名称 / hostname 解析，凭据不经过模型），可指定名称；目录不存在默认报错，`createDir: true` 时本机 / 远程递归创建；路径已登记则原样返回（`created: false`，不改名）；与已有工作区重名时报错并列出同名工作区，由用户选择换名或使用已有；`openSession: true` 在后台新建绑定该工作区的会话并返回 `sessionId`（不跳转界面）。`list_workspaces` 列出工作区（区分本机 / 远程）与保险箱主机（不含凭据）（`src/agent/workspace-tool.ts`）。
 
+### 适配 DSH 0.3.0（运行时保留 0.2.x 旧接口回退）
+
+- 安全：远程会话屏蔽只会在本机执行的 `apply_patch` / `read_image`。0.3.0 起 `apply_patch` 随 `edit` 默认开启，插件未接管它，远程会话里模型调用会改到本机占位目录；提示词同步说明改文件用 `edit` / `write`（`src/agent/register.ts` 的 `LOCAL_ONLY_TOOLS`）。
+- 安全：PTC（代码执行）模式或工具根注册表不可用、取不到内置工具时，远程会话改为屏蔽本机文件与 shell 工具并告警，只保留插件自带的远程 `bash`；此前接管会静默失效、调用全部落到本机。读取 `read` 上限失败不再让整个接管回滚。
+- 修复：0.3.0 下远程 HTML 预览的样式、脚本、图片被宿主拒绝（实测无 cookie 401、沙箱 iframe 跨站 403）。预览请求改在宿主鉴权之前经 `webserver/request` 由插件接管，仍只凭预览令牌访问，Host 校验与根目录限制不变；0.2.x 照旧走命名路由（`src/preview-intercept.ts`）。
+- 修复：文件树「用系统应用打开 / 在文件管理器中显示」在 0.3.0 下静默消失。改用 `remote.desktopFiles` 的 `canOpen` / `open`，旧宿主回退 `remote.session`（`src/client/sidebar/host-bridge.ts`）。
+- 修复：H5 会话页模型目录加载失败。改用 0.3.0 的 `models/catalog`，旧宿主回退 `session/modelCatalog`。
+- 修复：DSH 绑定在局域网 IP 且未配 trustedHosts 时，终端、SFTP、预览等插件路由被插件自己的信任围栏 403；现与宿主一致放行绑定地址（`fenceHostsOf`）。
+- 修复：侧边对话补上 0.3.0 会话视图新增的必填 `onWorkspaceSelected`，接到宿主 `uiWorkspace.openWorkspace`。
+- 修复：自更新失败时提示缺少安装日志路径（0.3.0 改为 `packageResult.logPath`）；某个 `webserver/entry-url` 监听器出错时局域网访问不再丢掉已收集的登录地址；H5 时间上下文条目不再显示 `<system-reminder>` 外框。
+- 兼容：远程 `present` 的轮次边界改用 `agents.turnBoundaryOf`，消除 `sessionProjections.stateOf` 的弃用警告；接管的工具副本声明 `host: 'independent'` 并去掉 `origin` / `resolveHost`；所有插件路由显式声明 `auth: 'required'`。
+- 开发：开发依赖升到 `@deepseek-ai/*` 0.3.0-rc.1，补齐 0.3.0 改为 peer 的依赖（项目 `autoInstallPeers: false`）；React / `@types/react` 升到 19，`peerDependencies` 的 react 放宽为 `^18.2.0 || ^19.0.0`；不再使用全局 `JSX` 命名空间；测试改按 0.3.0 根注册表模型组装（`src/agent/tools-harness.ts`）。
+
 ## 0.14.0（2026-11-23）
 
 - 新增：独立的手机 H5 页面 `/dsh-workspace/m/`（只能经「远程访问」反向代理打开，受登录 cookie 保护，本机直连返回 404）。不加载宿主 Web 外壳，自带 React 独立打包、按面板分片懒加载并预压缩 gzip，首屏入口 gzip 约 56KB（原外壳主包约 970KB 且未压缩）。手机访问首页时代理 302 跳到 H5；页面菜单「切换桌面版」写入 `dshws_desktop` cookie，30 天内不再跳转。

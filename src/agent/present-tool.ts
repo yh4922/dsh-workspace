@@ -10,7 +10,8 @@
  *
  * 与宿主的耦合（核对版本：@deepseek-ai/dsh-tool-present、dsh-client-ui-deliverables 0.2.0-rc.2）：
  *   - 事件 deliverables/presented 的数据 { turn, callId, files: [{ path, description? }] }
- *   - sessionProjections.stateOf(session, 'turnBoundary') 的 openTurnStartSeq / lastTurn
+ *   - 轮次边界的 openTurnStartSeq / lastTurn：0.3.0 起取 agents.turnBoundaryOf(session)（宿主 present 同样如此），
+ *     旧宿主（0.2.x）退回 sessionProjections.stateOf(session, 'turnBoundary')（0.3.0 已弃用，调用会打警告）
  * 方案：.docs/远程工作区/远程文件交付卡片方案.md
  */
 import { existsSync } from 'node:fs'
@@ -42,14 +43,26 @@ export interface PresentExec {
   agent?: { session: unknown }
 }
 
-export interface TurnBoundarySource {
-  stateOf(session: unknown, key: 'turnBoundary'): unknown
+/** 取会话轮次边界（{ openTurnStartSeq, lastTurn }）；由 turnBoundarySourceOf 按宿主版本选定实现。 */
+export type TurnBoundarySource = (session: unknown) => unknown
+
+/**
+ * 选轮次边界来源：优先 agents.turnBoundaryOf（DSH 0.3.0 起），没有再退回 sessionProjections.stateOf。
+ * 不能反过来：0.3.0 仍保留 stateOf 但已弃用，每次调用都会在日志里打警告。
+ * @returns 两者都取不到时返回 undefined（调用方据此不接管 present，宿主原实现照常工作）
+ */
+export function turnBoundarySourceOf(agents: unknown, projections: unknown): TurnBoundarySource | undefined {
+  const a = agents as { turnBoundaryOf?: (session: unknown) => unknown } | undefined
+  if (typeof a?.turnBoundaryOf === 'function') return (session) => a.turnBoundaryOf?.(session)
+  const p = projections as { stateOf?: (session: unknown, key: 'turnBoundary') => unknown } | undefined
+  if (typeof p?.stateOf === 'function') return (session) => p.stateOf?.(session, 'turnBoundary')
+  return undefined
 }
 
 export interface RemotePresentDeps {
   binding: RemoteBinding
   backend: AgentBackend
-  projections: TurnBoundarySource
+  turnBoundary: TurnBoundarySource
   /** 宿主原 execute：全部是本机文件时交还给它（行为与未安装本插件时一致）。 */
   builtinExecute: (args: unknown, exec: unknown) => Promise<unknown>
   maxFiles?: number
@@ -102,8 +115,8 @@ export async function classifyPresentPath(binding: RemoteBinding, input: string,
   return { kind: 'remote', remotePath }
 }
 
-function openTurn(projections: TurnBoundarySource, session: unknown): number | undefined {
-  const boundary = projections.stateOf(session, 'turnBoundary') as { openTurnStartSeq?: unknown; lastTurn?: unknown } | undefined
+function openTurn(turnBoundary: TurnBoundarySource, session: unknown): number | undefined {
+  const boundary = turnBoundary(session) as { openTurnStartSeq?: unknown; lastTurn?: unknown } | undefined
   if (boundary === undefined || boundary.openTurnStartSeq === null || boundary.openTurnStartSeq === undefined) return undefined
   return typeof boundary.lastTurn === 'number' ? boundary.lastTurn : undefined
 }
@@ -136,7 +149,7 @@ export function createRemotePresent(deps: RemotePresentDeps): {
       }
 
       const session = exec.agent.session as SessionLike
-      const turn = openTurn(deps.projections, session)
+      const turn = openTurn(deps.turnBoundary, session)
       if (turn === undefined) throw new Error('present requires an open turn')
       if (files.length === 0 || files.length > maxFiles) throw new Error(`present accepts 1 to ${maxFiles} files`)
 

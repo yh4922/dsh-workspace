@@ -8,8 +8,10 @@
  * - @ 引用：宿主原生 @ 选择器发的是会话作用域事件 `slash/input-insert-reference`（dsh-client-ui-conversation 监听），
  *   输入框据此插入一个整体的文件「芯片」（显示 @文件名，发送时序列化为 @相对路径）。插入失败（旧宿主 / 草稿版本号缺失）
  *   退回 composer.ts 的模拟粘贴纯文本 `@路径`，再不行复制到剪贴板。目录与多选一律用纯文本（宿主的目录引用语法本就是文本 `@dir/`）。
- * - open-in-app：`ctx.get('remote.session')` 的 canOpenWorkspacePath / openWorkspacePath（dsh-api-session-controller，
- *   路径为宿主机上的绝对路径）。只对本机会话有意义：远程文件不在宿主机上。
+ * - open-in-app：DSH 0.3 起是 `ctx.get('remote.desktopFiles')` 的 canOpen / open（dsh-api-workspace-files，
+ *   升级指南 v0.2.3-alpha.3/desktop-files-remote：参数与结果不变，只是换了命名空间和方法名）；
+ *   取不到再回退 0.2.x 的 `ctx.get('remote.session')` canOpenWorkspacePath / openWorkspacePath（dsh-api-session-controller）。
+ *   路径为宿主机上的绝对路径，只对本机会话有意义：远程文件不在宿主机上。
  * ctx 在 register.tsx 注册右侧栏时设置；预览 / 单测里没有 ctx，全部按「不可用」处理。
  */
 import { insertIntoComposer, type InsertResult } from '../viewers/composer.js'
@@ -85,22 +87,50 @@ export async function referenceInChat(sessionId: string, items: ReadonlyArray<{ 
 
 // ------------------------------------------------------------------ open-in-app
 
+interface OpenRequest {
+  path: string
+  action?: 'reveal'
+}
+
+/** DSH 0.3+：desktopFiles 远程命名空间。 */
+interface DesktopFilesRemote {
+  canOpen?(): Promise<{ ok: boolean; value?: boolean }>
+  open?(request: OpenRequest): Promise<{ ok: boolean }>
+}
+
+/** DSH 0.2.x：同样的能力挂在 session 远程命名空间上（0.3 已删除）。 */
 interface SessionRemote {
   canOpenWorkspacePath?(): Promise<{ ok: boolean; value?: boolean }>
-  openWorkspacePath?(request: { path: string; action?: 'reveal' }): Promise<{ ok: boolean }>
+  openWorkspacePath?(request: OpenRequest): Promise<{ ok: boolean }>
+}
+
+/** 新旧两套接口归一成同一形状，调用方不关心宿主版本。 */
+interface OpenInAppRemote {
+  canOpen?(): Promise<{ ok: boolean; value?: boolean }>
+  open(request: OpenRequest): Promise<{ ok: boolean }>
 }
 
 /**
- * 为什么直接 get('remote.session') 而不是 get('remote').session：
+ * 为什么直接 get('remote.desktopFiles') / get('remote.session') 而不是 get('remote').xxx：
  * remote 是 cordis 服务，`.session` 会被追踪代理转成 ctx['remote.session'] 的属性访问，
- * 本插件 inject 里没有 remote.session，cordis 直接同步抛「cannot get property "remote.session" without inject」。
+ * 本插件 inject 里没有它，cordis 直接同步抛「cannot get property "remote.session" without inject」。
  * 这个异常发生在文件树的 useEffect 里（本机会话探测 open-in-app），被宿主插槽错误边界吞掉后整个标签变成空白。
  * ctx.get 不受 inject 约束，取不到返回 undefined；再包一层 try，任何形状变化都只降级为「不可用」。
+ * 新接口优先：0.3 宿主没有 session 上的旧方法；0.2.x 宿主没有 desktopFiles，才落到旧接口。
  */
-function sessionRemote(): SessionRemote | undefined {
+function openInAppRemote(): OpenInAppRemote | undefined {
   try {
+    const d = get<DesktopFilesRemote>('remote.desktopFiles')
+    if (d !== undefined && typeof d.open === 'function') {
+      const open = d.open.bind(d)
+      return { canOpen: typeof d.canOpen === 'function' ? d.canOpen.bind(d) : undefined, open }
+    }
     const s = get<SessionRemote>('remote.session')
-    return s !== undefined && typeof s.openWorkspacePath === 'function' ? s : undefined
+    if (s !== undefined && typeof s.openWorkspacePath === 'function') {
+      const open = s.openWorkspacePath.bind(s)
+      return { canOpen: typeof s.canOpenWorkspacePath === 'function' ? s.canOpenWorkspacePath.bind(s) : undefined, open }
+    }
+    return undefined
   } catch {
     return undefined
   }
@@ -111,14 +141,15 @@ let openInAppProbe: Promise<boolean> | undefined
 /** 宿主能否把路径交给系统桌面打开（只探测一次；网页版远程访问时为 false）。 */
 export function openInAppAvailable(): Promise<boolean> {
   if (openInAppProbe !== undefined) return openInAppProbe
-  const s = sessionRemote()
+  const r = openInAppRemote()
   // 调用方在 React effect 里用它：同步抛错会让整个标签空白，所以这里保证只返回 Promise、永不抛。
   try {
+    const canOpen = r?.canOpen
     openInAppProbe =
-      s?.canOpenWorkspacePath === undefined
+      canOpen === undefined
         ? Promise.resolve(false)
-        : Promise.resolve(s.canOpenWorkspacePath()).then(
-            (r) => r.ok && r.value === true,
+        : Promise.resolve(canOpen()).then(
+            (res) => res.ok && res.value === true,
             () => false
           )
   } catch {
@@ -129,10 +160,10 @@ export function openInAppAvailable(): Promise<boolean> {
 
 /** 用系统默认应用打开（reveal = 在文件管理器中显示）。path 为宿主机原生绝对路径。 */
 export async function openInApp(path: string, reveal = false): Promise<boolean> {
-  const s = sessionRemote()
-  if (s?.openWorkspacePath === undefined) return false
+  const r = openInAppRemote()
+  if (r === undefined) return false
   try {
-    return (await s.openWorkspacePath(reveal ? { path, action: 'reveal' } : { path })).ok
+    return (await r.open(reveal ? { path, action: 'reveal' } : { path })).ok
   } catch {
     return false
   }

@@ -125,6 +125,15 @@ describe('buildTranscript', () => {
     expect(presentedFiles({ files: 'nope' })).toEqual([])
   })
 
+  it('time-context：0.3 新记录取 sections[0].text（不带 system-reminder 外框），旧记录退回 content', () => {
+    const reading = 'Time sampled while preparing turn 1\nBrowser time zone: x\nElapsed: y'
+    const framed = [{ type: 'text', text: `<system-reminder>\n${reading}\n</system-reminder>` }]
+    expect(contextEntry({ kind: 'time-context', sections: [{ text: reading }] }, framed)).toEqual({ label: '时间', text: reading })
+    expect(contextEntry({ kind: 'time-context' }, [{ type: 'text', text: reading }])).toEqual({ label: '时间', text: reading })
+    expect(contextEntry({ kind: 'time-context', sections: [{ text: '' }] }, [{ type: 'text', text: 'old' }]).text).toBe('old')
+    expect(contextEntry({ kind: 'time-context', sections: 'bad' }, [{ type: 'text', text: 'old' }]).text).toBe('old')
+  })
+
   it('图片 / 文件附件', () => {
     const { items } = buildTranscript([
       ev(1, 'user/message', {

@@ -34,7 +34,7 @@ import {
 } from './remote-tools.js'
 import { UPLOAD_TOOL_NAME, uploadToolDefinition, type UploadDeps } from './upload-tool.js'
 import type { AttachmentService } from './upload-source.js'
-import { createRemotePresent, type PresentExec, type TurnBoundarySource } from './present-tool.js'
+import { createRemotePresent, turnBoundarySourceOf, type PresentExec } from './present-tool.js'
 import { openToolDefinition, type OpenToolDeps } from './open-tool.js'
 import { BS_OPEN_TOOL_NAME, OPEN_TOOL_NAME } from '../wire/open-in-sidebar.js'
 
@@ -65,6 +65,23 @@ interface AgentLike {
  * 主机配置 allowLocalShell 打开时保留它们 —— 此时命令确实跑在本机（主机表单有警示、日志留痕、提示词说明）。
  */
 const LOCAL_SHELLS = ['pwsh', 'powershell', 'cmd']
+
+/**
+ * 远程会话里一律屏蔽的内置工具：只在本机执行（声明 host: 'bound'，宿主按本机处理），插件又没有远程实现，
+ * 放着不管模型调用时会读写本机占位目录。
+ * - apply_patch：DSH 0.3.0 起随 edit 默认开启（升级指南 v0.2.3-alpha.2/apply-patch-default-on）。
+ * - read_image：有附件存储时注册。不并入 allowLocalFiles 的按路径分发 —— 远程路径没有可用实现，直接屏蔽最稳妥。
+ */
+const LOCAL_ONLY_TOOLS = ['apply_patch', 'read_image']
+
+/**
+ * 拿不到内置定义、无法包装接管时（PTC 根 / 根注册表不可用）必须屏蔽的本机文件与 shell 工具，
+ * 名字与正常路径里接管 / 隐藏的工具一致。
+ */
+const LOCAL_FILE_AND_SHELL_TOOLS = ['read', 'write', 'edit', 'glob', 'grep', 'bash', ...LOCAL_SHELLS, ...LOCAL_ONLY_TOOLS]
+
+/** PTC 根注册表唯一的直接调用入口（@deepseek-ai/dsh-tools 的 RUN_CODE_NAME；旧宿主没有该导出，这里写死）。 */
+const RUN_CODE_TOOL = 'run_code'
 
 export interface AgentToolsDeps {
   rt: WorkspaceRuntime
@@ -151,6 +168,18 @@ export function adaptBashValue(value: BashValue, keepCwd: boolean): BashValue {
   if (keepCwd) return value
   const { cwd: _cwd, ...rest } = value
   return rest
+}
+
+/**
+ * 内置定义换掉 execute 得到接管副本（参数、输出 schema、render、界面卡片原样保留）。
+ * DSH 0.3.0 起定义带 host（'bound' = 按 exec.host 在调用目标主机上执行）以及执行主机注册表设置的 origin / resolveHost，
+ * 这些描述的都是内置 execute；契约要求「替换 execute 的副本声明自己 body 的模式」（dsh-tools contracts.ts ToolDefinition.host）。
+ * 副本自己按绑定找远程主机、不读 exec.host，所以声明 'independent' 并去掉 origin / resolveHost，
+ * 否则宿主仍会按 bound 为它解析目标主机。旧宿主（0.2.x）的定义没有 host 字段：不多加字段，只换 execute。
+ */
+function withExecute(builtin: ToolDefinitionLike, execute: (args: unknown, exec: unknown) => Promise<unknown>): ToolDefinitionLike {
+  const { origin: _origin, resolveHost: _resolveHost, ...rest } = builtin
+  return 'host' in builtin ? { ...rest, host: 'independent', execute } : { ...rest, execute }
 }
 
 /**
@@ -338,12 +367,11 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
             offs.push(tools.restrict({ deny: [name] }))
           } catch {
             offs.push(
-              tools.register({
-                ...builtin,
-                execute: async () => {
+              tools.register(
+                withExecute(builtin, async () => {
                   throw new Error(`${name} is not available in a remote workspace (it would run on the local computer); use bash, which runs on the remote host`)
-                }
-              })
+                })
+              )
             )
           }
           result.hidden.push(name)
@@ -415,7 +443,25 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
       }
       if (binding === undefined) return
       const tools = scoped.tools
-      const caps: ReadCaps = { limit: readLimitOf(tools.get('read', agent)), maxLineLength: 2000, maxBytes: 50 * 1024 }
+      /**
+       * 必须按「该 Agent 的视图」查内置工具：DSH 0.1.7 起内置工具注册在 preset 作用域（Agent 的祖先），
+       * 不在全局层，tools.get(name) 不带作用域查不到 —— 曾因此一个工具也没接管，Agent 的 write 写到了本机。
+       * 会抛错（如 0.3.0 根注册表不可用时的 TOOL_REGISTRY_UNAVAILABLE），只在 step 里用：失败照常记入接管日志。
+       */
+      const builtinOf = (name: string): ToolDefinitionLike | undefined => tools.get(name, agent)
+      /** tools.get 的首个异常；有值即无法按内置定义接管（见下方 unwrappable）。 */
+      let registryError: unknown
+      /** 不抛错的 builtinOf：用在 step 之外，抛在 inject 回调里会让 cordis 回滚本回调里的全部注册。 */
+      const probe = (name: string): ToolDefinitionLike | undefined => {
+        try {
+          return builtinOf(name)
+        } catch (error) {
+          registryError ??= error
+          return undefined
+        }
+      }
+      // 根不可用时取不到内置 read 的默认行数：readLimitOf(undefined) 退回默认 2000。
+      const caps: ReadCaps = { limit: readLimitOf(probe('read')), maxLineLength: 2000, maxBytes: 50 * 1024 }
       /**
        * 工具看到的绑定是 exec 视角（issue #17）：模型、bash、glob / grep 只用一种写法，
        * 文件读写由后端换回 SFTP 视角。exec 根要连上主机才能确定（inject 回调必须同步），
@@ -438,11 +484,6 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
         return rooting
       }
       void ensureRoot()
-      /**
-       * 必须按「该 Agent 的视图」查内置工具：DSH 0.1.7 起内置工具注册在 preset 作用域（Agent 的祖先），
-       * 不在全局层，tools.get(name) 不带作用域查不到 —— 曾因此一个工具也没接管，Agent 的 write 写到了本机。
-       */
-      const builtinOf = (name: string): ToolDefinitionLike | undefined => tools.get(name, agent)
       const taken: string[] = []
       const failed: string[] = []
       // 每一步单独 try：inject 回调里任何一处抛错，cordis 会回滚本回调里已做的全部注册。
@@ -457,14 +498,13 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
       const wrap = (name: string, run: (args: never, exec: ToolExec) => Promise<unknown>): boolean => {
         const builtin = builtinOf(name)
         if (builtin === undefined) return false
-        tools.register({
-          ...builtin,
-          execute: async (args: unknown, exec: unknown) => {
+        tools.register(
+          withExecute(builtin, async (args: unknown, exec: unknown) => {
             guard(binding, exec as ToolExec)
             await ensureRoot()
             return await run(args as never, exec as ToolExec)
-          }
-        })
+          })
+        )
         return true
       }
       /**
@@ -480,9 +520,8 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
       ): boolean => {
         const builtin = builtinOf(name)
         if (builtin === undefined) return false
-        tools.register({
-          ...builtin,
-          execute: async (args: unknown, exec: unknown) => {
+        tools.register(
+          withExecute(builtin, async (args: unknown, exec: unknown) => {
             // 与 wrap 同一条硬校验：会话已不再绑定这个远程工作区时一律拒绝——本机分支也不放行，
             // 否则「远程会话被改绑 / 工作区被移走」后，本机分支仍能读写这台电脑上的文件。
             guard(binding, exec as ToolExec)
@@ -494,21 +533,32 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
             }
             await ensureRoot()
             return await run(args as never, exec as ToolExec)
-          }
-        })
+          })
+        )
         return true
       }
-      const filePathOf = (args: { file_path?: string }): string | undefined => args.file_path
-      const searchPathOf = (args: { path?: string }): string | undefined => args.path
-      step('read', () => wrapWithLocalFiles('read', filePathOf, (args, exec) => remoteRead(env, args, exec)))
-      step('write', () => wrapWithLocalFiles('write', filePathOf, (args, exec) => remoteWrite(env, args, exec)))
-      step('edit', () => wrapWithLocalFiles('edit', filePathOf, (args, exec) => remoteEdit(env, args, exec)))
-      step('glob', () => wrapWithLocalFiles('glob', searchPathOf, (args, exec) => remoteGlob(env, args, exec)))
-      step('grep', () => wrapWithLocalFiles('grep', searchPathOf, (args, exec) => remoteGrep(env, args, exec)))
-      step('bash', () => {
-        // 包装内置定义 = 沿用宿主的 output schema 校验结果，前台结果是否带 cwd 必须跟随宿主版本（issue #14）。
-        const keepCwd = bashOutputAcceptsCwd(builtinOf('bash'))
-        if (wrap('bash', async (args, exec) => adaptBashValue(await remoteBash(env, args, exec), keepCwd))) return true
+      /**
+       * 屏蔽一个本机执行、又没有远程实现的内置工具（在本 inject 作用域内，Agent 释放时随 fiber 一并撤下）。
+       * 先 restrict：DSH 0.3.0 起接受尚无来源提供的名字，宿主稍后才注册（如附件存储晚到时的 read_image）也照样屏蔽；
+       * 旧宿主对未知名字会抛错 —— 此时内置定义存在就用同名拒绝版本遮蔽，不存在则无需处理。
+       * @returns 屏蔽前内置定义确实可见（记入接管日志）
+       */
+      const hideBuiltin = (name: string, reason: string): boolean => {
+        // 查不到（含查询抛错）也照样 restrict：屏蔽不依赖内置定义
+        const builtin = probe(name)
+        try {
+          tools.restrict({ deny: [name] })
+        } catch {
+          if (builtin === undefined) return false
+          tools.register(
+            withExecute(builtin, async () => {
+              throw new Error(reason)
+            })
+          )
+        }
+        return builtin !== undefined
+      }
+      const registerRemoteBash = (): boolean => {
         if (deps.defineTool === undefined) return false
         tools.register(
           deps.defineTool(
@@ -519,20 +569,59 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
           )
         )
         return true
-      })
-      // 本机 shell：按主机配置隐藏 / 保留，配置变化即时同步（见 mountLocalShells）。
-      // 内置定义先取好：隐藏后再查可能查不到 / 查到遮蔽版本，恢复时要用原定义。
-      try {
-        const builtins = LOCAL_SHELLS.flatMap((n): Array<[string, ToolDefinitionLike]> => {
-          const builtin = builtinOf(n)
-          return builtin === undefined ? [] : [[n, builtin]]
+      }
+      /**
+       * DSH 0.3.0 的 PTC（代码执行）根下 tools.get 只返回 run_code，内置工具全是 undefined：照常包装会静默一个也接管不了，
+       * 模型在 run_code 程序里调 read / bash 全落到本机。根注册表不可用（tools.get 抛错）时同样拿不到内置定义。
+       * 两种情况都退而屏蔽本机文件与 shell 工具（作用域自己的注册不受 restrict 影响，所以插件自带的远程 bash 照常可用）。
+       */
+      const unwrappable =
+        probe('read') === undefined && probe('bash') === undefined && (registryError !== undefined || probe(RUN_CODE_TOOL) !== undefined)
+      const filePathOf = (args: { file_path?: string }): string | undefined => args.file_path
+      const searchPathOf = (args: { path?: string }): string | undefined => args.path
+      if (unwrappable) {
+        // 一次 restrict 屏蔽全部：这里拿不到内置定义，没有「同名拒绝版本」可退，也无从按主机配置保留本机 shell。
+        step(`deny ${LOCAL_FILE_AND_SHELL_TOOLS.join('/')}`, () => {
+          tools.restrict({ deny: LOCAL_FILE_AND_SHELL_TOOLS })
+          return true
         })
-        const shells = mountLocalShells(agent, binding, tools, builtins)
-        taken.push(...shells.hidden.map((n) => `hide ${n}`))
-        failed.push(...shells.failed)
-      } catch (error) {
-        failed.push('local shells')
-        deps.rt.log.error(binding.hostId, 'agent', '处理本机 shell 失败', error)
+        step('bash', registerRemoteBash)
+        deps.rt.log.warn(
+          binding.hostId,
+          'agent',
+          `${registryError !== undefined ? '工具根注册表不可用，远程工具接管不可用' : 'PTC 模式下远程工具接管不可用'}：拿不到内置工具定义，已屏蔽本机文件与 shell 工具（${LOCAL_FILE_AND_SHELL_TOOLS.join(', ')}），只保留插件自带的远程 bash 等工具（${agent.session.id ?? '?'}）。`
+        )
+      } else {
+        step('read', () => wrapWithLocalFiles('read', filePathOf, (args, exec) => remoteRead(env, args, exec)))
+        step('write', () => wrapWithLocalFiles('write', filePathOf, (args, exec) => remoteWrite(env, args, exec)))
+        step('edit', () => wrapWithLocalFiles('edit', filePathOf, (args, exec) => remoteEdit(env, args, exec)))
+        step('glob', () => wrapWithLocalFiles('glob', searchPathOf, (args, exec) => remoteGlob(env, args, exec)))
+        step('grep', () => wrapWithLocalFiles('grep', searchPathOf, (args, exec) => remoteGrep(env, args, exec)))
+        step('bash', () => {
+          // 包装内置定义 = 沿用宿主的 output schema 校验结果，前台结果是否带 cwd 必须跟随宿主版本（issue #14）。
+          const keepCwd = bashOutputAcceptsCwd(builtinOf('bash'))
+          if (wrap('bash', async (args, exec) => adaptBashValue(await remoteBash(env, args, exec), keepCwd))) return true
+          return registerRemoteBash()
+        })
+        // 本机 shell：按主机配置隐藏 / 保留，配置变化即时同步（见 mountLocalShells）。
+        // 内置定义先取好：隐藏后再查可能查不到 / 查到遮蔽版本，恢复时要用原定义。
+        try {
+          const builtins = LOCAL_SHELLS.flatMap((n): Array<[string, ToolDefinitionLike]> => {
+            const builtin = builtinOf(n)
+            return builtin === undefined ? [] : [[n, builtin]]
+          })
+          const shells = mountLocalShells(agent, binding, tools, builtins)
+          taken.push(...shells.hidden.map((n) => `hide ${n}`))
+          failed.push(...shells.failed)
+        } catch (error) {
+          failed.push('local shells')
+          deps.rt.log.error(binding.hostId, 'agent', '处理本机 shell 失败', error)
+        }
+        // 本机执行、没有远程实现的工具：一律屏蔽（见 LOCAL_ONLY_TOOLS）。
+        step('hide apply_patch', () =>
+          hideBuiltin('apply_patch', 'apply_patch is not available in a remote workspace (it would modify files on the local computer); use edit or write, which operate on the remote host')
+        )
+        step('hide read_image', () => hideBuiltin('read_image', 'read_image is not available in a remote workspace (it reads files on the local computer)'))
       }
       // 附件上传：宿主没有附件服务（旧版）或拿不到 defineTool 时不注册，不暴露一个必然失败的工具。
       step(UPLOAD_TOOL_NAME, () => {
@@ -552,15 +641,15 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
         return true
       })
       // present：远程路径在宿主那里按本机文件系统校验必然失败。包装宿主定义（描述、render、卡片不变），
-      // 缺 sessionProjections 或作用域不能挂监听时不接管，宿主原实现照常工作。
+      // 取不到轮次边界（agents.turnBoundaryOf 与旧的 sessionProjections 都没有）或作用域不能挂监听时不接管，宿主原实现照常工作。
       step('present', () => {
         const builtin = builtinOf('present')
-        const projections = c.get('sessionProjections') as TurnBoundarySource | undefined
-        if (builtin === undefined || typeof projections?.stateOf !== 'function' || typeof scoped.on !== 'function') return false
+        const turnBoundary = turnBoundarySourceOf(c.get('agents'), c.get('sessionProjections'))
+        if (builtin === undefined || turnBoundary === undefined || typeof scoped.on !== 'function') return false
         const present = createRemotePresent({
           binding: view,
           backend: env.backend,
-          projections,
+          turnBoundary,
           builtinExecute: (args, exec) => builtin.execute(args, exec)
         })
         // tools/result 按 Agent 作用域分发（ToolRuntime.notifyResult 的 scopeTarget），宿主 present 也在这一层监听；
@@ -568,14 +657,13 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
         scoped.on('tools/result', (exec: unknown, result: unknown) => {
           present.onResult(exec as PresentExec, result as { isError?: boolean } | undefined)
         })
-        tools.register({
-          ...builtin,
-          execute: async (args: unknown, exec: unknown) => {
+        tools.register(
+          withExecute(builtin, async (args: unknown, exec: unknown) => {
             guard(binding, exec as ToolExec)
             await ensureRoot()
             return await present.execute(args, exec as PresentExec)
-          }
-        })
+          })
+        )
         return true
       })
       deps.rt.log.info(
@@ -682,6 +770,8 @@ export function remotePromptText(binding: RemoteBinding | undefined, hostLabel: 
   return [
     `This session's workspace is a remote SSH workspace on ${hostLabel}, rooted at ${root}.`,
     fileTools,
+    // 与 LOCAL_ONLY_TOOLS 的屏蔽一致：告诉模型改文件用 edit / write，别去找 apply_patch。
+    'apply_patch and read_image are not available in this remote workspace (they would act on this computer); use edit or write to change remote files.',
     `Use POSIX paths: absolute (e.g. ${root.replace(/\/+$/, '')}/src/main.ts) or relative to the workspace root.`,
     `The local directory ${binding.localPath} is only a placeholder that binds this session to the remote host; do not put project files there.`,
     'bash runs `bash -lc` on the remote host in a fresh shell each call (pass workdir instead of cd). run_in_background is unavailable; for long-running processes use `nohup <cmd> > /tmp/<name>.log 2>&1 &` and read the log.',

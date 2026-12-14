@@ -274,6 +274,11 @@ export interface SidechatConversationProps {
   useConversation?: Selector<{ activeTargets?: { size: number } }>
   useSessions?: Selector<{ byId?: Record<string, { blank?: boolean } | undefined> }>
   renderFactorySlot?(name: string, props: object, options: { slots: Record<string, unknown> }): ReactNode
+  /**
+   * 空白会话 Hero 里选中工作区后的动作（宿主 WorkspaceSelectedHandler：(workspaceId, adopt) => Promise<void>）。
+   * 宿主子代理侧栏注入的是 uiWorkspace.openWorkspace；本插件的子插槽若注入了同名能力就透传，否则用空函数。
+   */
+  openWorkspace?(workspaceId: string, adopt: unknown): Promise<void>
 }
 
 /** 固定显示「对话」视图（与宿主 FixedChatConversationView 一致）。 */
@@ -282,6 +287,13 @@ function FixedChatView(props: { renderSlot(name: string, props: object): ReactNo
 }
 
 const ALWAYS_UNDEFINED = (): undefined => undefined
+
+/**
+ * DSH 0.3 起 conversation.content 的 onWorkspaceSelected 是必填（0.2.x 不认识这个字段，多传无害）。
+ * 侧边对话是从已有轮次分叉出来的会话，几乎不会出现空白 Hero 的工作区选择；拿不到宿主打开工作区的能力时
+ * 给空函数而不是省略 —— 省略会让宿主在用户真的点选时调用 undefined 抛错。
+ */
+const IGNORE_WORKSPACE_SELECTED = async (): Promise<void> => undefined
 
 /**
  * 子插槽 dshws.sidechat.conversation 的内容：宿主 conversation.content 工厂（embedded 变体）。
@@ -304,7 +316,12 @@ export function SidechatConversation(props: SidechatConversationProps) {
     <>
       {props.renderFactorySlot(
         'conversation.content',
-        { variant: 'embedded', phase: settling ? 'settling' : hero ? 'hero' : 'active', hero },
+        {
+          variant: 'embedded',
+          phase: settling ? 'settling' : hero ? 'hero' : 'active',
+          hero,
+          onWorkspaceSelected: props.openWorkspace ?? IGNORE_WORKSPACE_SELECTED
+        },
         { slots: { views: FixedChatView } }
       )}
     </>

@@ -19,11 +19,12 @@ import { UPDATE_HTTP_PREFIX, createUpdateHttpHandler } from './update/http.js'
 import path from 'node:path'
 import { pluginRoot } from './paths.js'
 import { isLocalId } from './local/local-fs.js'
-import { isTrustedRequest } from './terminal/trust-fence.js'
+import { bindHostEntry, isTrustedRequest } from './terminal/trust-fence.js'
 import { attachSocket, terminalIdFromUrl, type SocketLike } from './terminal/socket.js'
 import { SFTP_HTTP_PREFIX, createSftpHttpHandler } from './sftp/http.js'
 import { ASSETS_PREFIX, createAssetsHandler } from './assets-route.js'
 import { PREVIEW_PREFIX, createPreviewHandler } from './preview-route.js'
+import { createPreviewInterceptor } from './preview-intercept.js'
 import { MOBILE_PREFIX, createMobileHandler } from './mobile-route.js'
 import { MOBILE_FWD_PREFIX, createForwardHandler } from './mobile-fwd-route.js'
 import { fileURLToPath } from 'node:url'
@@ -83,16 +84,27 @@ interface UpgradeRequest {
   headers: Record<string, string | string[] | undefined>
 }
 
+/**
+ * 路由鉴权策略（DSH 0.3.0 dsh-host-webserver 的 WebAuthPolicy；也可是按请求选择的函数，本插件不用）。
+ * 0.3.0 未声明时默认 'required'：请求必须先过宿主围栏（Host / Origin / 跨站）并带有效的宿主登录 cookie。
+ * 0.2.x 的 register 只按 kind / path 存路由对象，多出的字段被忽略。
+ */
+type WebAuthPolicy = 'anonymous' | 'required' | 'deny'
+
 interface WebServerFace {
   registerUpgrade(route: {
     path: string
     handler: (req: UpgradeRequest, socket: unknown, head: Uint8Array) => void
+    auth?: WebAuthPolicy
   }): () => void
   register(route: {
     kind: 'exact' | 'prefix'
     path: string
     handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>
+    auth?: WebAuthPolicy
   }): () => void
+  /** 绑定地址（0.3.0 起为具体 IP 字面量）；宿主围栏把它与回环同等放行，见 fenceHostsOf。 */
+  host?: string
 }
 
 interface WebRuntimeFace {
@@ -119,6 +131,19 @@ export function trustedHostsOf(ctx: unknown): readonly string[] {
   return []
 }
 
+/**
+ * 插件路由信任围栏实际使用的主机表：宿主信任列表 + webServer 绑定地址（不带端口）。
+ * 与 DSH 0.3.0 宿主围栏一致：它在回环与 trustedHosts 之外放行监听器自己的绑定 IP
+ * （dsh-client-connection api-request-trust.ts 的 isBindAddressAuthority，取 webServer.host）。
+ * DSH 绑在局域网 IP 又没配 trustedHosts 时，原先终端 / SFTP / 预览会被插件自己 403。
+ * 取不到 webServer 或其 host 不是 IP 字面量（0.2.x 可能没有该字段）时退回 trustedHostsOf，不放宽。
+ */
+export function fenceHostsOf(ctx: unknown): readonly string[] {
+  const list = trustedHostsOf(ctx)
+  const bind = bindHostEntry((getService(ctx, 'webServer') as { host?: unknown } | undefined)?.host)
+  return bind === undefined ? list : [...list, bind]
+}
+
 /** 宿主 webserver/entry-url 事件收集的入口项（dsh-host-webserver 的 WebEntryUrl）。 */
 interface WebEntryUrl {
   label?: string
@@ -142,7 +167,8 @@ export function hostTokenUrl(ctx: unknown, base: string): string | undefined {
   try {
     emit.call(ctx, webServer, 'webserver/entry-url', base, entries)
   } catch {
-    return undefined
+    // 0.3.0 的 ctx.emit 在某个监听器同步抛错时仍会跑完其余监听器，最后抛 AggregateError：
+    // 已收集进 entries 的入口仍然有效，不能因别的监听器出错就整体放弃，继续按下面的规则筛选。
   }
   const root = new URL(base)
   const entry = entries.find((candidate) => {
@@ -413,7 +439,8 @@ function mountRemotePrompt(ctx: Context, runtime: WorkspaceRuntime, localShellAg
 /** 注册终端 WebSocket 升级路由，并在前面挡一道与 /api 网关一致的信任围栏。 */
 function mountTerminalSocket(ctx: Context, runtime: WorkspaceRuntime): void {
   const face = ctx as unknown as { webServer: WebServerFace & { port?: number } }
-  const trustedHosts = (): readonly string[] => trustedHostsOf(ctx)
+  // 每次请求现取：信任列表 + 绑定地址（见 fenceHostsOf）。
+  const trustedHosts = (): readonly string[] => fenceHostsOf(ctx)
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 })
   runtime.log.info('', 'startup', `宿主 Web 服务已就绪（端口 ${face.webServer.port ?? '未知'}），开始挂载终端与文件传输路由。`)
 
@@ -430,6 +457,8 @@ function mountTerminalSocket(ctx: Context, runtime: WorkspaceRuntime): void {
     () =>
       face.webServer.registerUpgrade({
         path: TERMINAL_WS_PATH,
+        // 0.3.0：先过宿主围栏 + 宿主登录 cookie（同源页面发起的 WebSocket 带 cookie），handler 内再过插件围栏。
+        auth: 'required',
         handler: (req, socket, head) => {
           // 每次请求现读 trustedHosts：部署方更新信任列表后无需重启插件即生效。
           if (!isTrustedRequest(req, trustedHosts())) {
@@ -470,6 +499,7 @@ function mountTerminalSocket(ctx: Context, runtime: WorkspaceRuntime): void {
       face.webServer.register({
         kind: 'prefix',
         path: SFTP_HTTP_PREFIX,
+        auth: 'required',
         handler: createSftpHttpHandler({
           rt: runtime,
           fs: runtime.files,
@@ -487,6 +517,7 @@ function mountTerminalSocket(ctx: Context, runtime: WorkspaceRuntime): void {
       face.webServer.register({
         kind: 'prefix',
         path: UPDATE_HTTP_PREFIX,
+        auth: 'required',
         handler: createUpdateHttpHandler({
           updater: runtime.updater,
           dir: path.join(pluginRoot(), 'updates'),
@@ -498,6 +529,7 @@ function mountTerminalSocket(ctx: Context, runtime: WorkspaceRuntime): void {
   )
 
   // 编辑器资源的 HTTP 入口（网页版可用；前端默认走远程调用，这里仅作补充）。
+  // 加载方都在 DSH 页面同源上下文（主框架 import()、主框架创建的 Worker），带宿主 cookie，0.3.0 下 'required' 可用。
   const assetsDir = runtime.web.assetsDir
   if (assetsDir !== undefined) {
     ctx.effect(
@@ -505,28 +537,33 @@ function mountTerminalSocket(ctx: Context, runtime: WorkspaceRuntime): void {
         face.webServer.register({
           kind: 'prefix',
           path: ASSETS_PREFIX,
+          auth: 'required',
           handler: createAssetsHandler(assetsDir, trustedHosts)
         }),
       'dsh-workspace: static assets'
     )
   }
   // 远程 HTML 预览：令牌鉴权（见 preview-route.ts），经 SFTP 读取。
+  const previewHandler = createPreviewHandler({
+    grants: runtime.previews,
+    trustedHosts: trustedHosts,
+    open: async (hostId, remotePath) => {
+      const d = await (isLocalId(hostId) ? runtime.localFiles : runtime.files).openDownload(hostId, remotePath)
+      return { stream: d.stream, size: d.size }
+    }
+  })
+  // DSH 0.2.x：命名路由，宿主不做 cookie 鉴权，凭路径令牌访问。
+  // 0.3.0 上这条路由到不了（下面的截获先接管），声明 'required' 只是兜底：万一截获失效也不会变成匿名可访问。
   ctx.effect(
-    () =>
-      face.webServer.register({
-        kind: 'prefix',
-        path: PREVIEW_PREFIX,
-        handler: createPreviewHandler({
-          grants: runtime.previews,
-          trustedHosts: trustedHosts,
-          open: async (hostId, remotePath) => {
-            const d = await (isLocalId(hostId) ? runtime.localFiles : runtime.files).openDownload(hostId, remotePath)
-            return { stream: d.stream, size: d.size }
-          }
-        })
-      }),
+    () => face.webServer.register({ kind: 'prefix', path: PREVIEW_PREFIX, auth: 'required', handler: previewHandler }),
     'dsh-workspace: html preview route'
   )
+  // DSH 0.3.0：宿主会以「无 cookie / 跨站 / Origin: null」拒掉沙箱 iframe 发出的子资源请求，
+  // 所以在宿主鉴权之前的 webserver/request 里截获预览前缀，仍由同一个处理函数校验令牌与 Host（见 preview-intercept.ts）。
+  // 监听器挂在本 webServer 子作用域上（ctx.on 随作用域回收）；0.2.x 没有该事件，监听器不会被调用。
+  ;(ctx as unknown as {
+    on(name: string, listener: (req: IncomingMessage, res: ServerResponse, next: () => Promise<void>) => Promise<void>): () => void
+  }).on('webserver/request', createPreviewInterceptor(previewHandler))
   // 移动端 H5 独立页面：只对局域网反代提供（门禁在 handler 内部），资源目录 lib/mobile/ 与本文件同级。
   let mobileDir: string | undefined
   try {
@@ -537,7 +574,7 @@ function mountTerminalSocket(ctx: Context, runtime: WorkspaceRuntime): void {
   if (mobileDir !== undefined) {
     const dir = mobileDir
     ctx.effect(
-      () => face.webServer.register({ kind: 'prefix', path: MOBILE_PREFIX, handler: createMobileHandler(dir, trustedHosts) }),
+      () => face.webServer.register({ kind: 'prefix', path: MOBILE_PREFIX, auth: 'required', handler: createMobileHandler(dir, trustedHosts) }),
       'dsh-workspace: mobile h5 route'
     )
   }
@@ -547,6 +584,8 @@ function mountTerminalSocket(ctx: Context, runtime: WorkspaceRuntime): void {
       face.webServer.register({
         kind: 'prefix',
         path: MOBILE_FWD_PREFIX,
+        // 只经局域网反代访问：反代改写成回环同源请求并注入宿主 cookie，所以 'required' 可用。
+        auth: 'required',
         handler: createForwardHandler({
           trustedHosts,
           deniedPorts: () => [face.webServer.port, runtime.lan?.status(false).config.port].filter((p): p is number => typeof p === 'number')
@@ -567,7 +606,7 @@ function mountTerminalSocket(ctx: Context, runtime: WorkspaceRuntime): void {
       }
     }, 'dsh-workspace: lan upstream')
     ctx.effect(
-      () => face.webServer.register({ kind: 'exact', path: LAN_WHOAMI_PATH, handler: createWhoamiHandler(() => lan.localKey) }),
+      () => face.webServer.register({ kind: 'exact', path: LAN_WHOAMI_PATH, auth: 'required', handler: createWhoamiHandler(() => lan.localKey) }),
       'dsh-workspace: lan whoami route'
     )
   }

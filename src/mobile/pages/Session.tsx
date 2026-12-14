@@ -5,12 +5,12 @@
  * @FilePath: /dsh-workspace/src/mobile/pages/Session.tsx
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
-import { rpc } from '../net/rpc.js'
+import { rpc, RpcError } from '../net/rpc.js'
 import { goBack } from '../router.js'
 import { answerApproval, answerContinuedQuestion, answerQuestion, useApprovals, useQuestions } from '../data/approvals.js'
 import { useSessionFollow } from '../data/follow.js'
 import { continuedQuestions } from '../data/questions.js'
-import { patchSessionMeta, UNTITLED, useSessionMeta } from '../data/sessions.js'
+import { isAuthError, patchSessionMeta, UNTITLED, useSessionMeta } from '../data/sessions.js'
 import { buildTranscript, isRunning, withThinking, type ChatItem } from '../data/transcript.js'
 import { QuestionCard } from '../chat/QuestionCard.js'
 import { openSheet, primeSessionCwd, SheetHost } from '../sheet/index.js'
@@ -24,8 +24,28 @@ import { Icon } from '../icons.js'
 type Pending = Extract<ChatItem, { kind: 'user' }> & { requestId: string }
 
 let catalogPromise: Promise<ModelCatalog> | undefined
+
+/**
+ * DSH 0.3 把模型目录从 `session/modelCatalog` 挪到 `models/catalog`（升级指南 v0.2.3-alpha.3/models-remote），
+ * 返回结构不变（default + groups，新版多出的 routableProviders / failures 这里用不到）。
+ * 新名优先；0.2.x 宿主没有它会回业务错误，才退回旧名。登录失效 / 网络 / 中止不是「方法不存在」，直接抛；
+ * 旧名也失败时抛新名的错误 —— 0.3 宿主上它才是真实原因（旧名必然不存在）。
+ */
+async function fetchCatalog(): Promise<ModelCatalog> {
+  try {
+    return await rpc<ModelCatalog>('models/catalog', {})
+  } catch (e) {
+    if (!(e instanceof RpcError) || isAuthError(e) || e.code === 'rpc/network') throw e
+    try {
+      return await rpc<ModelCatalog>('session/modelCatalog', {})
+    } catch {
+      throw e
+    }
+  }
+}
+
 function loadCatalog(): Promise<ModelCatalog> {
-  catalogPromise ??= rpc<ModelCatalog>('session/modelCatalog', {}).catch((e: unknown) => {
+  catalogPromise ??= fetchCatalog().catch((e: unknown) => {
     catalogPromise = undefined
     throw e
   })

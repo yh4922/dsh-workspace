@@ -186,7 +186,14 @@ export function registerSidechat(ctx: ClientContext, deps: { t: Translate; api: 
             name: 'sidebar.right.pane.tab',
             key: SIDECHAT_KIND,
             inject: inject as never,
-            children: { [SIDECHAT_CONVERSATION_SLOT]: { kind: 'single', scope: 'session' } }
+            // 子插槽注入 openWorkspace，供 conversation.content 的 onWorkspaceSelected 使用（写法同宿主子代理侧栏 sidebar.chat.conversation）。
+            children: {
+              [SIDECHAT_CONVERSATION_SLOT]: {
+                kind: 'single',
+                scope: 'session',
+                inject: { openWorkspace: (workspaceId: string, adopt: unknown) => host.openWorkspace(workspaceId, adopt) }
+              }
+            }
           } as never,
           SidechatTab as never
         )

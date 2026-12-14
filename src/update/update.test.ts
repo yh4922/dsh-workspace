@@ -200,6 +200,19 @@ describe('Updater', () => {
     expect(updater.status().job.message).toMatch(/incompatible-version/)
   })
 
+  it('安装失败的日志路径：0.3.0 取 packageResult.logPath（优先），0.2.x 回退顶层 logPath', async () => {
+    const v3 = setup({ application: 'failed', packageResult: { output: 'boom', logPath: 'C:/logs/new.log' }, logPath: 'C:/logs/old.log' })
+    await v3.updater.check()
+    v3.updater.startLatest()
+    await settle(v3.updater)
+    expect(v3.updater.status().job.message).toContain('日志：C:/logs/new.log')
+    const v2 = setup({ application: 'failed', logPath: 'C:/logs/old.log' })
+    await v2.updater.check()
+    v2.updater.startLatest()
+    await settle(v2.updater)
+    expect(v2.updater.status().job.message).toContain('日志：C:/logs/old.log')
+  })
+
   it('离线包：先检查返回信息，确认后才安装；已失效的 token 拒绝', async () => {
     const { updater, specs, root } = setup({ application: 'restart-required' })
     mkdirSync(path.join(root, 'updates'), { recursive: true })

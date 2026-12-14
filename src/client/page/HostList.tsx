@@ -3,7 +3,7 @@
  * @Author: YangHeng
  * @FilePath: /dsh-workspace/src/client/page/HostList.tsx
  */
-import { useMemo, useState, type DragEvent } from 'react'
+import { useMemo, useState, type DragEvent, type JSX } from 'react'
 import { Menu, StateDot, type StateDotProps } from '@deepseek-ai/dsh-client-ui-primitives'
 import { IconChevronDown } from '../icons.js'
 import { IconButton, IconFolder, IconMore, IconPencil, IconPlus, IconPulse, IconServer, IconTerminal, IconTrash } from '../sidebar/ui.js'

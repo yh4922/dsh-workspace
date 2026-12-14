@@ -336,6 +336,12 @@ export function contextEntry(source: Record<string, unknown>, content: unknown):
   let label = CONTEXT_LABELS[kind] ?? (kind.startsWith('plugin:') ? kind.slice(7) : kind)
   const name = str(source.name)
   if (kind === 'skill-invocation' && name !== undefined) label = `技能：${name}`
+  // DSH 0.3 起新写入的 time-context 正文外面包了 <system-reminder> 两行（给模型看的），
+  // 不带外框的读数在 source.sections[0].text（升级指南 v0.2.3-alpha.2/time-context-reminder）；旧记录没有它，退回 content。
+  if (kind === 'time-context') {
+    const reading = str(rec(arr(source.sections)[0])?.text)
+    if (reading !== undefined && reading !== '') return { label, text: reading }
+  }
   return { label, text: textOfContent(content) }
 }
 

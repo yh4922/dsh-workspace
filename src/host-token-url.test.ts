@@ -55,4 +55,28 @@ describe('hostTokenUrl', () => {
     }
     expect(hostTokenUrl(boom, BASE)).toBeUndefined()
   })
+
+  it('0.3.0 emit 错误隔离：其它监听器抛错（AggregateError）时仍用已收集到的入口', () => {
+    const ctx = {
+      get: (n: string) => (n === 'webServer' ? {} : undefined),
+      emit(_thisArg: unknown, _name: string, base: string, entries: Entry[]) {
+        // 模拟 cordis：先跑完全部监听器（其中一个抛错），最后抛 AggregateError
+        const errors: unknown[] = []
+        for (const l of [
+          () => {
+            throw new Error('listener failed')
+          },
+          () => entries.push({ label: 'dsh web', url: `${base}?token=ok` })
+        ]) {
+          try {
+            l()
+          } catch (e) {
+            errors.push(e)
+          }
+        }
+        if (errors.length > 0) throw new AggregateError(errors)
+      }
+    }
+    expect(hostTokenUrl(ctx, BASE)).toBe(`${BASE}?token=ok`)
+  })
 })

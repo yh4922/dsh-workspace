@@ -4,7 +4,7 @@
  * @Date: 2026-10-16 21:00:00
  * @FilePath: /dsh-workspace/src/client/memory/MemoryPane.tsx
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react'
 import { Button, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '../context.js'
 import type { WorkspaceApi } from '../api.js'

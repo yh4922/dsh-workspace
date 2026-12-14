@@ -49,6 +49,7 @@ function fakeHost(over: Partial<SidechatHost> = {}): SidechatHost {
     fork: vi.fn(async () => 'child'),
     openAside: vi.fn(() => true),
     openMain: vi.fn(() => true),
+    openWorkspace: vi.fn(async () => undefined),
     archive: vi.fn(async () => undefined),
     closeTabsOf: vi.fn(() => 1),
     ...over
@@ -171,6 +172,14 @@ describe('createSidechatHost: archive / closeTabsOf', () => {
     await createSidechatHost({ get: (n) => (n === 'workspaces' ? ws : undefined) }, () => undefined).archive('s')
     expect(ws.archiveSession).toHaveBeenCalledWith('s', {})
     await expect(createSidechatHost({ get: () => undefined }, () => undefined).archive('s')).rejects.toThrow()
+  })
+
+  it('openWorkspace：透传 uiWorkspace.openWorkspace；宿主没有（0.2.x）时静默忽略', async () => {
+    const ui = { openWorkspace: vi.fn(async () => undefined) }
+    const adopt = { kind: 'x' }
+    await createSidechatHost({ get: (n) => (n === 'uiWorkspace' ? ui : undefined) }, () => undefined).openWorkspace('w1', adopt)
+    expect(ui.openWorkspace).toHaveBeenCalledWith('w1', adopt)
+    await expect(createSidechatHost({ get: () => undefined }, () => undefined).openWorkspace('w1', adopt)).resolves.toBeUndefined()
   })
 
   it('关闭各会话里该子会话的侧边对话标签，其他标签不动', () => {

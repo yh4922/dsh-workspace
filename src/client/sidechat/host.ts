@@ -9,6 +9,7 @@
  * - ctx.sessions.using(id, { source }, op)：临时引用会话拿 binding.session.rename(title)（宿主 ClientSessions 自身没有 rename）；
  * - ctx.sessions.retain(id, { source, signal })：资源提供方里长期持有，交给 SessionProvider 渲染宿主会话视图；
  * - ctx.sidebarRight.openResource(address, { kind, preferNewPane })；ctx.uiWorkspace.openSession(id)（宿主「从这里分叉」后也这样打开）；
+ * - ctx.uiWorkspace.openWorkspace(workspaceId, adopt)：嵌入会话 Hero 里选中工作区（DSH 0.3 conversation.content 的必填 onWorkspaceSelected）；
  * - ctx.uiWorkspace.archiveSession(id, { stopActivity })：删除侧边对话时从左侧工作区移除会话（宿主没有会话删除接口，见 archive）；
  * - ctx.sidebarRight.tabsIn / closeIn（控制器上的非公开方法，探测不到就跳过）：删除后关闭已打开的该侧边对话标签。
  */
@@ -48,6 +49,11 @@ export interface SidechatHost {
   fork(parentId: string): Promise<string>
   openAside(childId: string, parentId?: string): boolean
   openMain(sessionId: string): boolean
+  /**
+   * 嵌入会话 Hero 里选中工作区后的动作，与宿主子代理侧栏注入的 uiWorkspace.openWorkspace 一致。
+   * 宿主没有该接口（0.2.x）时静默忽略 —— 0.2.x 的 conversation.content 也不会调用它。
+   */
+  openWorkspace(workspaceId: string, adopt: unknown): Promise<void>
   /**
    * 从左侧工作区移除会话：宿主没有公开的会话删除接口（ctx.sessions 只有 fork / retain / using 等，
    * workspaces.delete 删的是工作区登记），左侧会话列表的移除操作本身就是归档，这里用同一个接口
@@ -138,6 +144,11 @@ export function createSidechatHost(ctx: HostCtx, log: (m: string, e?: unknown) =
     },
     openMain(sessionId) {
       return call(get('uiWorkspace'), 'openSession', sessionId) || call(get('sessions'), 'open', sessionId)
+    },
+    async openWorkspace(workspaceId, adopt) {
+      const ui = get('uiWorkspace')
+      if (!fn(ui, 'openWorkspace')) return
+      await (ui as { openWorkspace(id: string, adopt: unknown): Promise<void> }).openWorkspace(workspaceId, adopt)
     },
     async archive(sessionId, options = {}) {
       const opts = options.stopActivity === true ? { stopActivity: true } : {}

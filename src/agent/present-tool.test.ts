@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { FakeBackend } from './fake-backend.js'
-import { REMOTE_MARKER, classifyPresentPath, createRemotePresent } from './present-tool.js'
+import { REMOTE_MARKER, classifyPresentPath, createRemotePresent, turnBoundarySourceOf } from './present-tool.js'
 
 const winBinding = { localPath: 'C:\\ph\\app', hostId: 'h1', remotePath: '/srv/app', title: 'app', createdAt: '' }
 const macBinding = { ...winBinding, localPath: '/Users/me/.dsh/workspaces/remote/h1/app' }
@@ -47,7 +47,7 @@ describe('createRemotePresent', () => {
     const present = createRemotePresent({
       binding: macBinding,
       backend,
-      projections: { stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 2 }) },
+      turnBoundary: () => ({ openTurnStartSeq: 1, lastTurn: 2 }),
       builtinExecute: async (args) => {
         builtin.push(args)
         return { turn: 2, files: [] }
@@ -77,5 +77,37 @@ describe('createRemotePresent', () => {
     const s = setup()
     await s.present.execute({ files: [{ path: '/Users/me/pic.png' }] }, { callId: 'c4', agent: { session: s.session } })
     expect(s.builtin).toEqual([{ files: [{ path: '/Users/me/pic.png' }] }])
+  })
+})
+
+describe('turnBoundarySourceOf', () => {
+  const session = { id: 's1' }
+  const fromAgents = { openTurnStartSeq: 5, lastTurn: 7 }
+  const fromProjections = { openTurnStartSeq: 1, lastTurn: 2 }
+
+  it('0.3.0：优先 agents.turnBoundaryOf，不再碰已弃用的 sessionProjections.stateOf', () => {
+    const stateCalls: unknown[] = []
+    const agents = {
+      turnBoundaryOf(this: unknown, s: unknown) {
+        // 按方法调用（this 指向 agents 服务），与宿主 ctx.agents.turnBoundaryOf(session) 一致
+        expect(this).toBe(agents)
+        return s === session ? fromAgents : undefined
+      }
+    }
+    const projections = { stateOf: (...args: unknown[]) => void stateCalls.push(args) }
+    const source = turnBoundarySourceOf(agents, projections)
+    expect(source?.(session)).toEqual(fromAgents)
+    expect(stateCalls).toEqual([])
+  })
+
+  it('旧宿主（0.2.x，agents 没有 turnBoundaryOf）：退回 sessionProjections.stateOf(session, "turnBoundary")', () => {
+    const projections = { stateOf: (s: unknown, key: string) => (s === session && key === 'turnBoundary' ? fromProjections : undefined) }
+    expect(turnBoundarySourceOf({ list: () => [] }, projections)?.(session)).toEqual(fromProjections)
+    expect(turnBoundarySourceOf(undefined, projections)?.(session)).toEqual(fromProjections)
+  })
+
+  it('两者都没有 → undefined（不接管 present）', () => {
+    expect(turnBoundarySourceOf(undefined, undefined)).toBeUndefined()
+    expect(turnBoundarySourceOf({ list: () => [] }, {})).toBeUndefined()
   })
 })

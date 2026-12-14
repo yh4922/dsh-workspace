@@ -29,7 +29,9 @@ export interface PluginManagerLike extends PluginManagerToggleLike {
   ): Promise<{
     application?: string
     error?: { code?: string; diagnostic?: string }
-    packageResult?: { output?: string }
+    /** 0.3.0 起日志路径只在 packageResult.logPath（dsh-plugin-manager 的 PackageResult）。 */
+    packageResult?: { output?: string; logPath?: string }
+    /** 0.2.x 的顶层日志路径；0.3.0 的 ChangeResult 已没有该字段，仅作回退。 */
     logPath?: string
   }>
   cancelInstall?(requestId: string): Promise<unknown> | unknown
@@ -234,7 +236,9 @@ export class Updater {
       if (application === 'failed' || application === 'cancelled') {
         const detail = result.error?.diagnostic ?? result.packageResult?.output ?? ''
         const code = result.error?.code ?? application
-        throw new Error(`安装失败（${code}）${detail !== '' ? `：${detail.slice(-800)}` : ''}${result.logPath !== undefined ? `\n日志：${result.logPath}` : ''}`)
+        // 0.3.0 的日志路径在 packageResult 里；0.2.x 在顶层，两者都取不到就不附日志行。
+        const logPath = result.packageResult?.logPath ?? result.logPath
+        throw new Error(`安装失败（${code}）${detail !== '' ? `：${detail.slice(-800)}` : ''}${logPath !== undefined ? `\n日志：${logPath}` : ''}`)
       }
       this.job = {
         phase: 'done',

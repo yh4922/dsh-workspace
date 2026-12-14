@@ -3,7 +3,7 @@
  * @Author: YangHeng
  * @FilePath: /dsh-workspace/src/client/page/FilesPane.tsx
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type JSX } from 'react'
 import { Button, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { HostView } from '../../types.js'
 import type { ListResult, ReadResult, RemoteEntry, SearchResult } from '../../wire/dto.js'

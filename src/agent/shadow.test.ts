@@ -9,8 +9,9 @@
  */
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { ToolRuntime, defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, projectToolSchema, type ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { createScope } from '@deepseek-ai/dsh-scope'
+import { callTool, mountToolRuntime } from './tools-harness.js'
 
 function readTool(label: string) {
   return defineTool({
@@ -29,9 +30,8 @@ async function setup() {
   const ctx = new Context()
   ctx.provide('systemPrompt')
   ctx.set('systemPrompt', { section: () => () => undefined, tools: () => () => undefined, getSectionOrder: () => 0 })
-  ctx.plugin(ToolRuntime as never, { mode: 'native', maxParallelSubCalls: 10 } as never)
-  await new Promise((r) => setTimeout(r, 50))
-  const tools = (ctx as unknown as { tools: ToolRuntime }).tools
+  // 0.3.0 根注册表模型：挂真实 NativeToolRegistry 作根（与宿主默认一致）。
+  const tools = await mountToolRuntime(ctx)
   tools.register(readTool('builtin') as never)
   return { ctx, tools }
 }
@@ -51,14 +51,7 @@ async function registerScoped(scopeCtx: unknown, definition: unknown): Promise<(
   return () => fiber.dispose()
 }
 
-const call = (tools: ToolRuntime, agent: object | undefined) =>
-  tools.execute({
-    callId: `c-${Math.random()}`,
-    name: 'read',
-    arguments: { file_path: '/x' },
-    signal: new AbortController().signal,
-    ...(agent !== undefined ? { agent } : {})
-  } as never) as Promise<{ content: Array<{ text?: string }>; isError?: boolean }>
+const call = (tools: ToolRuntime, agent: object | undefined) => callTool(tools, agent, 'read', { file_path: '/x' })
 
 describe('作用域同名工具遮蔽（真实 ToolRuntime）', () => {
   it('远程 Agent 的 read 命中插件实现，本地 Agent 仍命中内置实现', async () => {
@@ -73,10 +66,10 @@ describe('作用域同名工具遮蔽（真实 ToolRuntime）', () => {
     expect((await call(tools, localAgent)).content[0]?.text).toBe('builtin')
     expect((await call(tools, undefined)).content[0]?.text).toBe('builtin')
 
-    // 模型看到的工具清单：远程 Agent 只有一个 read（插件版），没有重名。
-    const schemas = tools.schemas(remoteAgent as never).filter((s: { name: string }) => s.name === 'read')
+    // 模型看到的工具清单（0.3.0：getAll 即根注册表的条目）：远程 Agent 只有一个 read（插件版），没有重名。
+    const schemas = tools.getAll(remoteAgent as never).filter((s) => s.name === 'read')
     expect(schemas).toHaveLength(1)
-    expect((schemas[0] as { description: string }).description).toBe('remote read')
+    expect(schemas[0]?.description).toBe('remote read')
   })
 
   it('包装全局定义：只换 execute，参数与渲染与内置完全相同（模型无感的基础）', async () => {
@@ -86,9 +79,14 @@ describe('作用域同名工具遮蔽（真实 ToolRuntime）', () => {
     const builtin = tools.get('read') as unknown as Record<string, unknown>
     await registerScoped(scope.ctx, { ...builtin, execute: async () => ({ from: 'remote-via-wrap' }) })
     expect((await call(tools, agent)).content[0]?.text).toBe('remote-via-wrap')
-    const local = tools.schemas(undefined).find((s: { name: string }) => s.name === 'read')
-    const remote = tools.schemas(agent as never).find((s: { name: string }) => s.name === 'read')
-    expect(remote).toEqual(local)
+    // 比较模型可见的 schema（name / description / parameters）：定义对象本身因 execute 不同必然不等。
+    const pick = (scope: unknown) => tools.getAll(scope as never).find((s) => s.name === 'read')
+    const local = pick(undefined)
+    const remote = pick(agent)
+    expect(remote).toBeDefined()
+    expect(projectToolSchema(remote as never, true)).toEqual(projectToolSchema(local as never, true))
+    // 渲染与输出契约同样原样沿用
+    expect(remote?.output).toBe(local?.output)
   })
 
   it('远程作用域释放后，同一 Agent 回落到内置实现', async () => {

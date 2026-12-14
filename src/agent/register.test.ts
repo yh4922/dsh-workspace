@@ -9,13 +9,14 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { ToolRuntime, defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, projectToolSchema, type ToolDefinition, type ToolRegistry, type ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import * as observationPolicy from '@deepseek-ai/dsh-fs-observation-policy'
 import { BindingStore } from '../workspace/bindings.js'
 import { PreimageStore } from './preimages.js'
 import { FakeBackend } from './fake-backend.js'
 import { adaptBashValue, bashOutputAcceptsCwd, mountAgentTools, readLimitOf, remotePromptText } from './register.js'
+import { callTool, createNativeRoot, mountToolRuntime, toolNames } from './tools-harness.js'
 import { createRuntime, DEFAULT_CONFIG, type WorkspaceRuntime } from '../runtime.js'
 import { WorkspaceGateway } from '../gateway.js'
 
@@ -41,6 +42,39 @@ function localTool(name: string, parameters: Record<string, unknown>) {
     },
     execute: async () => ({ local: true })
   } as never)
+}
+
+/**
+ * PTC 根注册表的替身（真实 PtcToolRegistry 不在开发依赖里）：行为照升级指南 v0.2.3-alpha.2/tool-registry-roots ——
+ * ctx.tools.get / getAll 只看到 run_code；各作用域的注册项（经 restrict 过滤后）只在程序里可绑定。
+ */
+class FakePtcRoot implements ToolRegistry {
+  private readonly sources: Array<Pick<ToolRegistry, 'get' | 'getAll'>> = []
+  private readonly runCode = {
+    name: 'run_code',
+    description: 'Run a program that calls tools.',
+    parameters: { type: 'object', properties: { code: { type: 'string' } } },
+    output: { schema: { type: 'object' }, render: () => [] },
+    execute: async () => ({})
+  } as unknown as ToolDefinition
+
+  register(): () => void {
+    throw new Error('register through ctx.tools')
+  }
+  include(registry: Pick<ToolRegistry, 'get' | 'getAll'>): () => void {
+    this.sources.push(registry)
+    return () => void this.sources.splice(this.sources.indexOf(registry), 1)
+  }
+  get(name: string): ToolDefinition | undefined {
+    return name === 'run_code' ? this.runCode : undefined
+  }
+  getAll(): readonly ToolDefinition[] {
+    return [this.runCode]
+  }
+  /** run_code 程序里可绑定的工具（某作用域看到的注册项）。 */
+  bindings(scope: unknown): ToolDefinition[] {
+    return this.sources.flatMap((s) => [...s.getAll(scope as never)])
+  }
 }
 
 /**
@@ -72,6 +106,12 @@ async function setup(options: {
   preexisting?: Array<{ cwd: 'remote' | 'local'; id: string }>
   /** 内置 bash 的 output schema（模拟不同版本宿主，issue #14）；传入时以它注册内置 bash，忽略 withBash。 */
   bashOutputSchema?: object
+  /** 根注册表：默认真实 NativeToolRegistry；'ptc' 用 FakePtcRoot；'none' 不选根（tools.get 抛 TOOL_REGISTRY_UNAVAILABLE）。 */
+  root?: 'native' | 'ptc' | 'none'
+  /** 注册 DSH 0.3.0 起默认存在、只在本机执行的 apply_patch / read_image 替身。 */
+  withLocalOnly?: boolean
+  /** agents.turnBoundaryOf 替身（DSH 0.3.0 起的轮次边界来源）；不传则 agents 服务没有该方法。 */
+  turnBoundaryOf?: (session: unknown) => unknown
 }) {
   const ctx = new Context()
   if (options.attachments !== undefined) {
@@ -84,10 +124,11 @@ async function setup(options: {
   }
   ctx.provide('systemPrompt')
   ctx.set('systemPrompt', { section: () => () => undefined, tools: () => () => undefined, getSectionOrder: () => 0 })
-  ctx.plugin(ToolRuntime as never, { mode: 'native', maxParallelSubCalls: 10 } as never)
+  // 0.3.0 根注册表模型：ToolRuntime 不再接受 mode 配置，由 setRoot 选根（默认与宿主一致的 NativeToolRegistry）。
+  const ptc = options.root === 'ptc' ? new FakePtcRoot() : undefined
+  const runtime = await mountToolRuntime(ctx, ptc ?? (options.root === 'none' ? 'none' : 'native'))
   ctx.plugin(observationPolicy as never, {} as never)
   await new Promise((r) => setTimeout(r, 50))
-  const runtime = (ctx as unknown as { tools: ToolRuntime }).tools
   const presetKey = { preset: 'standard' }
   const preset = createScope(ctx as never, presetKey)
   let presetTools: ToolRuntime | undefined
@@ -182,6 +223,10 @@ async function setup(options: {
   } else if (options.withBash) {
     tools.register(localTool('bash', { command: { type: 'string', required: true }, description: { type: 'string', required: true } }) as never)
   }
+  if (options.withLocalOnly === true) {
+    tools.register(localTool('apply_patch', { input: { type: 'string', required: true } }) as never)
+    tools.register(localTool('read_image', { file_path: { type: 'string', required: true } }) as never)
+  }
   const builtinPresentCalls: unknown[] = []
   if (options.withPresent === true) {
     const pending = new WeakMap<object, { session: { append(t: string, d: unknown): void }; files: unknown[] }>()
@@ -264,9 +309,9 @@ async function setup(options: {
     return agent
   }
   const preexisting = (options.preexisting ?? []).map((p) => makeAgent(p.cwd === 'remote' ? binding.localPath : sandbox, p.id))
-  if (options.preexisting !== undefined) {
+  if (options.preexisting !== undefined || options.turnBoundaryOf !== undefined) {
     ctx.provide('agents')
-    ctx.set('agents', { list: () => [...preexisting] })
+    ctx.set('agents', { list: () => [...preexisting], ...(options.turnBoundaryOf !== undefined ? { turnBoundaryOf: options.turnBoundaryOf } : {}) })
   }
   mountAgentTools(ctx as never, {
     rt,
@@ -302,12 +347,13 @@ async function setup(options: {
     ;(ctx as unknown as { emit(e: string, p: unknown): void }).emit('agent/created', { agent, source: 'new' })
     await new Promise((r) => setTimeout(r, 30))
   }
-  const call = (agent: object, name: string, args: Record<string, unknown>, callId = `c${Math.random()}`) =>
-    runtime.execute({ callId, name, arguments: args, signal: new AbortController().signal, agent } as never) as Promise<{
-      content: Array<{ text?: string }>
-      isError?: boolean
-    }>
-  return { ctx, tools: runtime, backend, binding, makeAgent, preexisting, created, call, logs, localShellAgents, hostListeners, notifyHosts, builtinPresentCalls, setOpen, openListeners, presetKey: usePreset ? presetKey : undefined }
+  // 0.3.0 的 execute 是批量接口（ToolBatchInput → ToolBatchResult），这里折回单次调用的 { content, isError }。
+  const call = (agent: object, name: string, args: Record<string, unknown>, callId = `c${Math.random()}`) => callTool(runtime, agent, name, args, callId)
+  /** 模型在该作用域看到的工具名（0.3.0 删除了 schemas()，清单 = getAll(scope)）。 */
+  const names = (scope: unknown): string[] => toolNames(runtime, scope)
+  /** 在内置工具那一层（preset / 全局）补注册：模拟宿主晚于 Agent 创建才提供的工具。 */
+  const registerBuiltin = (definition: unknown): (() => void) => tools.register(definition as never)
+  return { ctx, tools: runtime, backend, binding, makeAgent, preexisting, created, call, names, ptc, registerBuiltin, logs, localShellAgents, hostListeners, notifyHosts, builtinPresentCalls, setOpen, openListeners, presetKey: usePreset ? presetKey : undefined }
 }
 
 describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）', () => {
@@ -370,8 +416,8 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
     const local = s.makeAgent(sandbox, 'local-4')
     await s.created(remote)
     await s.created(local)
-    const remoteNames = s.tools.schemas(remote as never).map((t: { name: string }) => t.name).sort()
-    const localNames = s.tools.schemas(local as never).map((t: { name: string }) => t.name).sort()
+    const remoteNames = s.names(remote).sort()
+    const localNames = s.names(local).sort()
     expect(remoteNames).toContain('bash')
     expect(remoteNames).not.toContain('pwsh')
     expect(localNames).toEqual(['pwsh', 'read', 'write'])
@@ -387,9 +433,29 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
     const local = s.makeAgent(sandbox, 'local-5')
     await s.created(remote)
     await s.created(local)
-    const pick = (scope: unknown) => s.tools.schemas(scope as never).find((t: { name: string }) => t.name === 'read')
+    // 比较模型可见的 schema（name / description / parameters）：0.3.0 的 getAll 返回定义本身，execute 必然不同。
+    const pick = (scope: unknown) => s.tools.getAll(scope as never).find((t) => t.name === 'read')
     expect(pick(remote)).toBeDefined()
-    expect(pick(remote)).toEqual(pick(local))
+    expect(projectToolSchema(pick(remote) as ToolDefinition, true)).toEqual(projectToolSchema(pick(local) as ToolDefinition, true))
+    expect(pick(remote)?.output).toBe(pick(local)?.output)
+  })
+
+  it('【DSH 0.3.0】接管副本声明 host: independent 并去掉 origin / resolveHost；旧宿主定义（无 host）不多加字段', async () => {
+    const s = await setup({ withBash: false })
+    const glob = localTool('glob', { pattern: { type: 'string', required: true }, path: { type: 'string' } }) as unknown as Record<string, unknown>
+    s.registerBuiltin({ ...glob, host: 'bound', origin: { ...glob }, resolveHost: () => undefined })
+    const remote = s.makeAgent(s.binding.localPath, 'remote-host-mode')
+    const local = s.makeAgent(sandbox, 'local-host-mode')
+    await s.created(remote)
+    await s.created(local)
+    const pick = (scope: object, name: string) => s.tools.getAll(scope as never).find((t) => t.name === name) as unknown as Record<string, unknown>
+    // 副本的 execute 自己找远程主机、不读 exec.host：按契约声明自己 body 的模式
+    expect(pick(remote, 'glob').host).toBe('independent')
+    expect(pick(remote, 'glob')).not.toHaveProperty('origin')
+    expect(pick(remote, 'glob')).not.toHaveProperty('resolveHost')
+    expect(pick(local, 'glob').host).toBe('bound')
+    // 内置定义没有 host（0.2.x 形状）：副本也不带
+    expect(pick(remote, 'read')).not.toHaveProperty('host')
   })
 
   describe('【issue #14】远程 bash 的前台结果按宿主 schema 决定是否带 cwd', () => {
@@ -459,7 +525,7 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
     await s.created(remote)
     const r = await s.call(remote, 'read', { file_path: 'README.md' })
     expect(r.content[0]?.text).toBe('<path>/srv/app/README.md</path>\n1: hello\n2: world')
-    expect(s.tools.schemas(remote as never).map((t: { name: string }) => t.name)).not.toContain('pwsh')
+    expect(s.names(remote)).not.toContain('pwsh')
   })
 
   it('接管日志列出实际接管的工具（便于在「连接日志」里核对）', async () => {
@@ -479,7 +545,7 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
     })
     const remote = s.makeAgent(s.binding.localPath, 'remote-keep')
     await s.created(remote)
-    const names = s.tools.schemas(remote as never).map((t: { name: string }) => t.name)
+    const names = s.names(remote)
     expect(names).toContain('pwsh')
     expect(names).toContain('bash')
     expect(seen).toEqual(['h1'])
@@ -496,7 +562,7 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
     const s = await setup({ withBash: false, keepLocalShell: () => on })
     const remote = s.makeAgent(s.binding.localPath, 'remote-live')
     await s.created(remote)
-    const names = (): string[] => s.tools.schemas(remote as never).map((t: { name: string }) => t.name)
+    const names = (): string[] => s.names(remote)
     expect(names()).not.toContain('pwsh')
     expect(s.hostListeners.size).toBe(1)
 
@@ -537,7 +603,7 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
       })
       const remote = s.makeAgent(s.binding.localPath, 'remote-e2e')
       await s.created(remote)
-      const names = (): string[] => s.tools.schemas(remote as never).map((t: { name: string }) => t.name)
+      const names = (): string[] => s.names(remote)
       expect(names()).not.toContain('pwsh')
 
       await gw.lock({})
@@ -565,7 +631,7 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
     const off = await setup({ withBash: false, keepLocalShell: () => false })
     const a = off.makeAgent(off.binding.localPath, 'remote-off')
     await off.created(a)
-    expect(off.tools.schemas(a as never).map((t: { name: string }) => t.name)).not.toContain('pwsh')
+    expect(off.names(a)).not.toContain('pwsh')
     expect(off.localShellAgents.has(a)).toBe(false)
 
     const boom = await setup({
@@ -576,10 +642,101 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
     })
     const b = boom.makeAgent(boom.binding.localPath, 'remote-boom')
     await boom.created(b)
-    const names = boom.tools.schemas(b as never).map((t: { name: string }) => t.name)
+    const names = boom.names(b)
     expect(names).not.toContain('pwsh')
     expect(names).toContain('bash')
     expect((await boom.call(b, 'read', { file_path: 'README.md' })).isError).not.toBe(true)
+  })
+
+  describe('本机执行、没有远程实现的内置工具（DSH 0.3.0 起的 apply_patch / read_image）', () => {
+    it('远程会话清单里没有 apply_patch / read_image，调用也到不了本机实现；本地会话不变；接管日志留痕', async () => {
+      const s = await setup({ withBash: true, withLocalOnly: true, keepLocalFiles: () => true })
+      const remote = s.makeAgent(s.binding.localPath, 'remote-lo')
+      const local = s.makeAgent(sandbox, 'local-lo')
+      await s.created(remote)
+      await s.created(local)
+      expect(s.names(remote)).not.toContain('apply_patch')
+      expect(s.names(remote)).not.toContain('read_image')
+      expect(s.names(remote)).toEqual(expect.arrayContaining(['read', 'write', 'bash']))
+      expect(s.names(local).sort()).toEqual(['apply_patch', 'bash', 'pwsh', 'read', 'read_image', 'write'])
+      // allowLocalFiles 打开也不放行（不参与按路径分发）
+      for (const [name, args] of [
+        ['apply_patch', { input: '*** Begin Patch\n*** End Patch' }],
+        ['read_image', { file_path: 'C:\\Users\\me\\a.png' }]
+      ] as const) {
+        const r = await s.call(remote, name, args)
+        expect(r.isError, name).toBe(true)
+        expect(JSON.stringify(r.content)).not.toContain(`LOCAL ${name}`)
+      }
+      expect((await s.call(local, 'apply_patch', { input: 'x' })).content[0]?.text).toBe('LOCAL apply_patch')
+      expect(s.logs.some((m) => /远程会话已接管 Agent 工具：read, write, bash, hide pwsh, hide apply_patch, hide read_image/.test(m))).toBe(true)
+    })
+
+    it('宿主晚于会话才注册（如附件存储晚到时的 read_image）也已预先屏蔽；Agent 释放后屏蔽随作用域撤下', async () => {
+      const s = await setup({ withBash: true })
+      const remote = s.makeAgent(s.binding.localPath, 'remote-lo-late')
+      await s.created(remote)
+      s.registerBuiltin(localTool('read_image', { file_path: { type: 'string', required: true } }))
+      s.registerBuiltin(localTool('apply_patch', { input: { type: 'string', required: true } }))
+      expect(s.names(remote)).not.toContain('read_image')
+      expect(s.names(remote)).not.toContain('apply_patch')
+      // 晚到的工具屏蔽前不可见，不记入「已接管」
+      expect(s.logs.some((m) => /hide (apply_patch|read_image)/.test(m))).toBe(false)
+
+      ;(s.ctx as unknown as { emit(e: string, p: unknown): void }).emit('agent/disposed', { agent: remote })
+      await new Promise((r) => setTimeout(r, 30))
+      expect(s.names(remote)).toEqual(expect.arrayContaining(['read_image', 'apply_patch']))
+    })
+
+    it('提示词说明 apply_patch / read_image 不可用', () => {
+      const binding = { localPath: 'C:\\ph', hostId: 'h', remotePath: '/srv/app', title: 't', createdAt: '' }
+      expect(remotePromptText(binding, 'box')).toContain('apply_patch and read_image are not available in this remote workspace')
+      expect(remotePromptText(undefined, 'box')).toBe('')
+    })
+  })
+
+  describe('拿不到内置定义时（DSH 0.3.0 PTC 根 / 根注册表不可用）退而屏蔽本机工具', () => {
+    it('PTC 根：run_code 程序里绑定不到本机文件与 shell 工具，只剩插件自带的远程 bash；本地会话不变；warn 留痕', async () => {
+      const s = await setup({ withBash: true, withLocalOnly: true, root: 'ptc' })
+      const remote = s.makeAgent(s.binding.localPath, 'remote-ptc')
+      const local = s.makeAgent(sandbox, 'local-ptc')
+      await s.created(remote)
+      await s.created(local)
+      const ptc = s.ptc as FakePtcRoot
+      const bound = (scope: object): string[] => ptc.bindings(scope).map((d) => d.name)
+      // 模型直接可见的只有 run_code（PTC 根的行为）
+      expect(s.names(remote)).toEqual(['run_code'])
+      for (const name of ['read', 'write', 'pwsh', 'apply_patch', 'read_image']) expect(bound(remote), name).not.toContain(name)
+      expect(bound(remote)).toContain('bash')
+      expect(bound(local).sort()).toEqual(['apply_patch', 'bash', 'pwsh', 'read', 'read_image', 'write'])
+      expect(s.logs.some((m) => m.includes('PTC 模式下远程工具接管不可用') && m.includes('remote-ptc'))).toBe(true)
+      expect(s.logs.some((m) => m.includes('local-ptc'))).toBe(false)
+
+      // 程序里调用的 bash 是远程实现（不是本机替身）
+      const bash = ptc.bindings(remote).find((d) => d.name === 'bash') as ToolDefinition
+      expect(bash.description).toContain('remote host')
+      s.backend.responder = () => ({ stdout: 'remote\n' })
+      const value = await bash.execute({ command: 'hostname', description: 'Show host' }, { callId: 'p1', agent: remote, signal: new AbortController().signal } as never)
+      expect(value).toMatchObject({ kind: 'foreground', stdout: { text: 'remote\n' } })
+    })
+
+    it('根注册表不可用：tools.get 抛错不会回滚 inject（照常记接管日志），本机工具被屏蔽；之后根就绪也不落回本机', async () => {
+      const s = await setup({ withBash: true, root: 'none' })
+      const remote = s.makeAgent(s.binding.localPath, 'remote-noroot')
+      await s.created(remote)
+      expect(s.logs.some((m) => m.includes('工具根注册表不可用，远程工具接管不可用') && m.includes('remote-noroot'))).toBe(true)
+      expect(s.logs.some((m) => m.includes('远程会话已接管 Agent 工具') && m.includes('remote-noroot'))).toBe(true)
+
+      s.tools.setRoot(await createNativeRoot())
+      expect(s.names(remote)).not.toContain('read')
+      expect(s.names(remote)).not.toContain('pwsh')
+      expect(s.names(remote)).toContain('bash')
+      const r = await s.call(remote, 'read', { file_path: 'README.md' })
+      expect(r.isError).toBe(true)
+      expect(JSON.stringify(r.content)).not.toContain('LOCAL read')
+      s.backend.responder = () => ({ stdout: 'remote\n' })
+      expect((await s.call(remote, 'bash', { command: 'hostname', description: 'Show host' })).content[0]?.text).toBe('remote\n')
+    })
   })
 
   describe('allowLocalFiles（内置文件工具按路径分发）', () => {
@@ -664,7 +821,7 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
       // 本机绝对路径 → 宿主内置实现（替身的 read 形状不含 glob/grep，这里验证的是「交还 builtin」这条路径：
       // builtinOf 查不到 glob/grep 时 wrapWithLocalFiles 返回 false，注册不上——所以用 read 的替身验证分发，
       // glob/grep 分发逻辑与 read 完全同构，仅 localPathOf 取 args.path。
-      const schemas = s.tools.schemas(agent as never).map((t: { name: string }) => t.name)
+      const schemas = s.names(agent)
       expect(schemas).toContain('read')
     })
 
@@ -726,13 +883,13 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
       const local = s.makeAgent(sandbox, 'up-local')
       await s.created(remote)
       await s.created(local)
-      expect(s.tools.schemas(remote as never).map((t: { name: string }) => t.name)).toContain('upload_to_remote')
-      expect(s.tools.schemas(local as never).map((t: { name: string }) => t.name)).not.toContain('upload_to_remote')
+      expect(s.names(remote)).toContain('upload_to_remote')
+      expect(s.names(local)).not.toContain('upload_to_remote')
 
       const bare = await setup({ withBash: true })
       const r2 = bare.makeAgent(bare.binding.localPath, 'up-2')
       await bare.created(r2)
-      expect(bare.tools.schemas(r2 as never).map((t: { name: string }) => t.name)).not.toContain('upload_to_remote')
+      expect(bare.names(r2)).not.toContain('upload_to_remote')
     })
 
     it('上传本会话的图片到工作区相对路径，写审计日志，之后可直接 write', async () => {
@@ -823,9 +980,17 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
       return typeof p === 'string' && p.trim().length > 0 && (description === undefined || typeof description === 'string')
     }
     let boundary: { openTurnStartSeq: number | null; lastTurn: number } = { openTurnStartSeq: 10, lastTurn: 3 }
-    const projections = { stateOf: (_s: unknown, key: string) => (key === 'turnBoundary' ? boundary : undefined) }
+    /** 旧宿主（0.2.x）的轮次边界来源；0.3.0 起已弃用，只在 agents 没有 turnBoundaryOf 时使用。 */
+    let stateOfCalls = 0
+    const projections = {
+      stateOf: (_s: unknown, key: string) => {
+        stateOfCalls += 1
+        return key === 'turnBoundary' ? boundary : undefined
+      }
+    }
     beforeEach(() => {
       boundary = { openTurnStartSeq: 10, lastTurn: 3 }
+      stateOfCalls = 0
     })
 
     it('远程路径：远端校验通过后按宿主格式追加 deliverables/presented（绝对 / 相对 / 占位目录路径都规范化）', async () => {
@@ -840,6 +1005,8 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
         'call-pr-1'
       )
       expect(r.isError).not.toBe(true)
+      // 旧宿主路径：agents 没有 turnBoundaryOf 时退回 sessionProjections.stateOf
+      expect(stateOfCalls).toBeGreaterThan(0)
       expect(r.content[0]?.text).toBe('Presented /srv/app/docs/a.md\nPresented /srv/app/README.md\nPresented /srv/app/docs/a.md')
       expect(agent.appended).toEqual([
         {
@@ -909,7 +1076,38 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
       expect(agent.appended).toHaveLength(1)
     })
 
-    it('本地会话不接管；缺 sessionProjections 时远程会话也不接管（宿主原实现照常）', async () => {
+    it('DSH 0.3.0：轮次边界取 agents.turnBoundaryOf（按会话），不再调用已弃用的 sessionProjections.stateOf', async () => {
+      const seen: unknown[] = []
+      const s = await setup({
+        withBash: true,
+        withPresent: true,
+        projections,
+        turnBoundaryOf: (session) => {
+          seen.push(session)
+          return { openTurnStartSeq: 42, lastTurn: 9 }
+        }
+      })
+      const agent = s.makeAgent(s.binding.localPath, 'pr-030')
+      await s.created(agent)
+      expect(s.logs.some((m) => /已接管 Agent 工具：.*present/.test(m))).toBe(true)
+      const r = await s.call(agent, 'present', { files: [{ path: 'README.md' }] }, 'call-pr-030')
+      expect(r.isError, JSON.stringify(r.content)).not.toBe(true)
+      expect(agent.appended).toEqual([
+        { type: 'deliverables/presented', data: { turn: 9, callId: 'call-pr-030', files: [{ path: '/srv/app/README.md', remoteHost: 'h1' }] } }
+      ])
+      expect(seen).toEqual([agent.session])
+      expect(stateOfCalls).toBe(0)
+    })
+
+    it('DSH 0.3.0：turnBoundaryOf 报告没有进行中的轮次 → 报错', async () => {
+      const s = await setup({ withBash: true, withPresent: true, turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 9 }) })
+      const agent = s.makeAgent(s.binding.localPath, 'pr-030-closed')
+      await s.created(agent)
+      expect(JSON.stringify((await s.call(agent, 'present', { files: [{ path: 'README.md' }] })).content)).toContain('present requires an open turn')
+      expect(agent.appended).toEqual([])
+    })
+
+    it('本地会话不接管；turnBoundaryOf 与 sessionProjections 都没有时远程会话也不接管（宿主原实现照常）', async () => {
       const s = await setup({ withBash: true, withPresent: true, projections })
       const local = s.makeAgent(sandbox, 'pr-local')
       await s.created(local)
@@ -933,8 +1131,7 @@ describe('远程工具注册（真实 ToolRuntime + 真实先读后写策略）'
   })
 
   describe('open_in_sidebar', () => {
-    const names = (s: { tools: { schemas(scope: never): Array<{ name: string }> } }, agent: object) =>
-      s.tools.schemas(agent as never).map((t) => t.name)
+    const names = (s: { names(scope: unknown): string[] }, agent: object) => s.names(agent)
 
     it('未传开关时本地会话零注册（与旧行为一致）', async () => {
       const s = await setup({ withBash: true })

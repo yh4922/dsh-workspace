@@ -11,6 +11,7 @@
  * 「只有本机回环或显式信任的主机能访问服务端」，终端 socket 必须处在同一道围栏之后 ——
  * 一个没有围栏的终端 WebSocket 等于把远端 shell 交给任何能访问该端口的人。
  */
+import { isIP } from 'node:net'
 
 interface TrustRequest {
   headers: Record<string, string | string[] | undefined>
@@ -56,8 +57,32 @@ function isTrustedAuthority(hostUrl: URL, trustedHosts: readonly string[]): bool
 }
 
 /**
+ * 宿主 webServer 绑定地址 → 可并入信任列表的「不带端口」条目；不是具体 IP 字面量时返回 undefined。
+ *
+ * 为什么要放行绑定地址：DSH 0.3.0 的宿主围栏（dsh-client-connection 的 api-request-trust.ts，
+ * isBindAddressAuthority）在回环与 trustedHosts 之外还放行「监听器自己的绑定 IP」，按主机名比较、忽略端口与 %zone。
+ * DSH 绑在局域网 IP、又没配 trustedHosts 时，宿主页面能打开，插件自己的路由却按旧规则 403 —— 这里与宿主对齐。
+ * 安全上不扩大暴露面：IP 字面量不是 DNS 重绑定的攻击目标（恶意页面只能让浏览器带上它自己的域名作 Host），
+ * 而且绑定地址本来就是部署方选定、对外提供服务的地址；Origin / 跨站检查照常生效。
+ * 条目不带端口 = 匹配该主机名的任意端口，与宿主「忽略端口」一致。
+ * 只认具体 IP 字面量（与宿主 webServer 的配置约束一致）：主机名可能被解析到别处，通配地址（0.0.0.0 / ::）不是可拨的来源，都不放行。
+ */
+export function bindHostEntry(bindHost: unknown): string | undefined {
+  if (typeof bindHost !== 'string') return undefined
+  const zoneAt = bindHost.indexOf('%')
+  const address = zoneAt === -1 ? bindHost : bindHost.slice(0, zoneAt)
+  const family = isIP(address)
+  if (family === 0) return undefined
+  const entry = family === 6 ? `[${address}]` : address
+  const parsed = parseAuthority(entry)
+  if (parsed === undefined) return undefined
+  if (parsed.hostname === '0.0.0.0' || parsed.hostname === '[::]' || parsed.hostname === '[::ffff:0:0]') return undefined
+  return parsed.hostname
+}
+
+/**
  * 判断一个请求能否进入插件路由。
- * @param trustedHosts 本部署服务的非回环地址（宿主 webRuntime 提供，每次请求现读）。
+ * @param trustedHosts 本部署服务的非回环地址（宿主信任列表 + webServer 绑定地址，见 index.ts 的 fenceHostsOf，每次请求现读）。
  */
 export function isTrustedRequest(request: TrustRequest, trustedHosts: readonly string[]): boolean {
   const host = header(request.headers, 'host')

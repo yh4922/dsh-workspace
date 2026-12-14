@@ -4,6 +4,8 @@
 
 ## 未发布
 
+## 0.15.0（2026-12-14）
+
 - 兼容 DSH 0.3.0：`peerDependencies` 里 `@deepseek-ai/dsh-*` 的范围追加 `|| ^0.3.0-rc.1`。此前宿主以 `incompatible-version` 拒载整个插件，侧栏「远程工作区」入口、主页面、右侧栏标签与「添加工作区」接管全部消失；插件用到的插槽（`sidebar.panellist`、`main`、`sidebar.workspaces.directoryFlow`、`conversation.hero.workspace.directoryFlow`、`sidebar.right.pane.tab`）、服务（`sidebarRightTabs`、`contextMenus`、`layout`）与工具注册表接口（`tools.get(name, scope)` / `register` / `restrict`）在 0.3.0 中仍然存在。
 - 修复：DSH 0.3.0 下「远程访问」报「宿主未提供浏览器登录接口（connection.authenticatedUrl）」，代理换不到宿主登录 cookie。0.3.0 把 `authenticatedUrl()` 从 `connection` 服务收进 host-authentication-token 插件内部，只经同步事件 `webserver/entry-url` 发布带启动 token 的入口地址；现在先取旧接口，取不到时以 `webServer` 为 this 派发该事件，只认与上游同源同路径、恰好带一个 token 的入口（与宿主 remote-connection 的取法一致）。cookie 名与 `GET /?token=` 换取流程未变（`src/index.ts` 的 `hostTokenUrl`）。
 - 新增：Agent 工具 `create_workspace` / `list_workspaces`，本机会话与远程会话都可用（「侧边栏 → Agent 工作区工具」开关，默认开）。`create_workspace` 可创建本机工作区（DSH 所在本机的绝对路径）或远程工作区（只能引用保险箱里已保存的主机，按 id / 名称 / hostname 解析，凭据不经过模型），可指定名称；目录不存在默认报错，`createDir: true` 时本机 / 远程递归创建；路径已登记则原样返回（`created: false`，不改名）；与已有工作区重名时报错并列出同名工作区，由用户选择换名或使用已有；`openSession: true` 在后台新建绑定该工作区的会话并返回 `sessionId`（不跳转界面）。`list_workspaces` 列出工作区（区分本机 / 远程）与保险箱主机（不含凭据）（`src/agent/workspace-tool.ts`）。

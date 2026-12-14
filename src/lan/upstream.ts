@@ -4,8 +4,9 @@
  * @Date: 2026-10-30 18:00:00
  * @FilePath: /dsh-workspace/src/lan/upstream.ts
  *
- * 宿主 /api 与页面都要求签名 cookie（dsh-auth-*，绑定 host:port）。代理用宿主连接服务的
- * authenticatedUrl() 拿到带启动 token 的地址，像本机浏览器一样 GET 一次，截下 Set-Cookie，
+ * 宿主 /api 与页面都要求签名 cookie（dsh-auth-*，绑定 host:port）。代理先取带启动 token 的地址
+ * （0.2.x：connection.authenticatedUrl()；0.3.0+：webserver/entry-url 事件，见 index.ts 的 hostTokenUrl），
+ * 像本机浏览器一样 GET 一次，截下 Set-Cookie，
  * 之后转发时注入。手机端永远拿不到这份 cookie：踢出设备只需作废插件自己的 cookie。
  */
 import { request as httpRequest, type ClientRequest, type IncomingHttpHeaders, type IncomingMessage } from 'node:http'
@@ -58,7 +59,7 @@ export class UpstreamAuth {
 
   /**
    * @param target 上游地址；宿主 Web 服务未就绪时返回 undefined
-   * @param tokenUrl 由宿主连接服务生成的带启动 token 的地址（authenticatedUrl）；宿主不支持时返回 undefined
+   * @param tokenUrl 带启动 token 的宿主登录地址（见 index.ts 的 hostTokenUrl）；宿主不支持时返回 undefined
    */
   constructor(
     private readonly target: () => UpstreamTarget | undefined,
@@ -85,7 +86,7 @@ export class UpstreamAuth {
 
   private fetchCookie(target: UpstreamTarget): Promise<string> {
     const url = this.tokenUrl(`${upstreamOrigin(target)}/`)
-    if (url === undefined) return Promise.reject(new UpstreamAuthError('宿主未提供浏览器登录接口（connection.authenticatedUrl）'))
+    if (url === undefined) return Promise.reject(new UpstreamAuthError('宿主未提供浏览器登录地址（connection.authenticatedUrl / webserver/entry-url 均不可用）'))
     const parsed = new URL(url)
     return new Promise((resolve, reject) => {
       const req = requestFor(target)(

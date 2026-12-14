@@ -29,6 +29,7 @@ import { MOBILE_FWD_PREFIX, createForwardHandler } from './mobile-fwd-route.js'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { mountAgentTools, remotePromptText } from './agent/register.js'
+import { mountWorkspaceTools, type RegistryLike, type SessionControllerLike } from './agent/workspace-tool.js'
 import { createHostInternal, type ProbeContext } from './host-internal/index.js'
 import { mountMemoryEvents, mountMemoryPrompt } from './memory/mount.js'
 import { LanService, type SettingsFace } from './lan/service.js'
@@ -118,6 +119,44 @@ export function trustedHostsOf(ctx: unknown): readonly string[] {
   return []
 }
 
+/** 宿主 webserver/entry-url 事件收集的入口项（dsh-host-webserver 的 WebEntryUrl）。 */
+interface WebEntryUrl {
+  label?: string
+  url: string
+  open?: boolean
+}
+
+/**
+ * 取带启动 token 的宿主登录地址（局域网访问代理用它换宿主登录 cookie）。
+ * DSH 0.2.x 由 connection.authenticatedUrl() 直接给出；0.3.0 起该方法收进 host-authentication-token
+ * 插件内部，只经同步事件 webserver/entry-url 对外发布 —— 与宿主 remote-connection 的 tokenLoginUrl 同一取法：
+ * 只认与 base 同源、同路径且恰好带一个非空 token 参数的那一项。都取不到时返回 undefined。
+ */
+export function hostTokenUrl(ctx: unknown, base: string): string | undefined {
+  const connection = getService(ctx, 'connection') as { authenticatedUrl?: (base: string) => string } | undefined
+  if (typeof connection?.authenticatedUrl === 'function') return connection.authenticatedUrl(base)
+  const webServer = getService(ctx, 'webServer')
+  const emit = (ctx as { emit?: (thisArg: unknown, name: string, ...args: unknown[]) => unknown }).emit
+  if (webServer === undefined || typeof emit !== 'function') return undefined
+  const entries: WebEntryUrl[] = []
+  try {
+    emit.call(ctx, webServer, 'webserver/entry-url', base, entries)
+  } catch {
+    return undefined
+  }
+  const root = new URL(base)
+  const entry = entries.find((candidate) => {
+    try {
+      const url = new URL(candidate.url)
+      const tokens = url.searchParams.getAll('token')
+      return url.origin === root.origin && url.pathname === root.pathname && tokens.length === 1 && tokens[0] !== ''
+    } catch {
+      return false
+    }
+  })
+  return entry?.url
+}
+
 /** 现取宿主服务；服务不存在时 cordis 可能抛错，统一当作缺席。 */
 function getService(ctx: unknown, name: string): unknown {
   try {
@@ -161,14 +200,11 @@ export function apply(ctx: Context, config: PluginConfig): void {
   })
   runtime.lan = lan
   lan.settings = () => getService(ctx, 'settings') as SettingsFace | undefined
-  lan.tokenUrl = (base) => {
-    const connection = getService(ctx, 'connection') as { authenticatedUrl?: (base: string) => string } | undefined
-    return typeof connection?.authenticatedUrl === 'function' ? connection.authenticatedUrl(base) : undefined
-  }
+  lan.tokenUrl = (base) => hostTokenUrl(ctx, base)
   ctx.effect(() => () => void lan.dispose(), 'dsh-workspace: lan access')
 
   // 构造即注册 cordis 服务 `dshWorkspace`；清单让 API 网关能分发浏览器的调用。
-  new WorkspaceGateway(ctx, runtime)
+  const gateway = new WorkspaceGateway(ctx, runtime)
   const typert = (ctx as unknown as { typert: TypertHost }).typert
   ctx.effect(() => typert.register(HOST_MANIFEST), 'dsh-workspace: typert manifest')
 
@@ -289,6 +325,49 @@ export function apply(ctx: Context, config: PluginConfig): void {
     })
   }
   inject(['systemPrompt'], (sub) => mountMemoryPrompt(sub, memory))
+
+  // Agent 工具 create_workspace / list_workspaces（本机 / 远程会话都注册，受偏好 workspaceTools 控制）。
+  // workspaceRegistry 复用上面记忆模块注入的引用；sessionController 只有 openSession 用到，同样按可选服务注入。
+  const hostRefs: { sessionController?: SessionControllerLike } = {}
+  inject(['sessionController'], (sub) => {
+    sub.effect(() => {
+      hostRefs.sessionController = (sub as unknown as { sessionController: SessionControllerLike }).sessionController
+      return () => {
+        hostRefs.sessionController = undefined
+      }
+    }, 'dsh-workspace: session controller')
+  })
+  ctx.effect(
+    () =>
+      mountWorkspaceTools(ctx, {
+        deps: {
+          registry: () => (memory.refs as { workspaceRegistry?: unknown }).workspaceRegistry as RegistryLike | undefined,
+          sessions: () => hostRefs.sessionController,
+          hosts: () => runtime.vault.listHosts(),
+          bindings: () => runtime.bindings.list(),
+          // 路径可能是 SSH 视角（SFTP 根不同的主机，issue #17）：先按 SFTP 视角查，再查原样路径。
+          remoteStat: async (hostId, p) => {
+            const view = await runtime.paths.view(hostId)
+            for (const candidate of [...new Set([view.toSftp(p) ?? p, p])]) {
+              const info = await runtime.files.statPath(hostId, candidate)
+              if (info !== undefined) return info.type === 'dir' ? 'dir' : info.type === 'file' ? 'file' : 'other'
+            }
+            return undefined
+          },
+          remoteMkdirp: async (hostId, p) => {
+            const view = await runtime.paths.view(hostId)
+            await runtime.files.mkdirp(hostId, view.toSftp(p) ?? p)
+            runtime.log.info(hostId, 'workspace', `Agent 创建工作区时新建了远程目录 ${p}`)
+          },
+          createRemote: (input) => gateway.createRemoteWorkspace(input)
+        },
+        defineTool: defineTool as (d: unknown) => unknown,
+        enabled: () => runtime.prefs.get().sidebar.workspaceTools,
+        subscribe: (listener) => runtime.prefs.subscribe(() => listener()),
+        log: (message, error) => log.error('', 'agent', message, error)
+      }),
+    'dsh-workspace: workspace tools'
+  )
   ctx.effect(() => mountMemoryEvents(ctx, memory, defineTool as (d: unknown) => unknown), 'dsh-workspace: memory events')
 
   // 所有副作用都挂在 fiber 上，卸载/重载时自动回收。

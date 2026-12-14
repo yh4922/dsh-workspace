@@ -176,6 +176,11 @@ export function SidebarPane(props: SidebarPaneProps) {
           control={<Switch checked={prefs.openInSidebar} label={t('sbm.openInSidebar')} onChange={(next) => save({ openInSidebar: next })} />}
         />
         <SettingRow
+          title={t('sbm.workspaceTools')}
+          desc={t('sbm.workspaceToolsHint')}
+          control={<Switch checked={prefs.workspaceTools} label={t('sbm.workspaceTools')} onChange={(next) => save({ workspaceTools: next })} />}
+        />
+        <SettingRow
           title={t('sbm.tasksAutoOpen')}
           desc={t('sbm.tasksAutoOpenHint')}
           control={<Switch checked={prefs.tasksAutoOpen} label={t('sbm.tasksAutoOpen')} onChange={(next) => save({ tasksAutoOpen: next })} />}

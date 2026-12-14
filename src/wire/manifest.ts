@@ -297,6 +297,7 @@ function sidebarPrefsPatch() {
       largeFileMB: z.number().int().min(LARGE_FILE_MB_MIN).max(LARGE_FILE_MB_MAX).optional(),
       htmlNoSandbox: z.boolean().optional(),
       openInSidebar: z.boolean().optional(),
+      workspaceTools: z.boolean().optional(),
       tasksAutoOpen: z.boolean().optional(),
       imeGuard: z.boolean().optional(),
       customCss: z.string().max(CUSTOM_CSS_MAX).optional(),

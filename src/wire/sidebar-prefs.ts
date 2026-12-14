@@ -47,6 +47,8 @@ export interface SidebarPrefs {
   htmlNoSandbox: boolean
   /** Agent 工具 open_in_sidebar（默认开）。 */
   openInSidebar: boolean
+  /** Agent 工具 create_workspace / list_workspaces（默认开）。 */
+  workspaceTools: boolean
   /** 新子代理 / 后台任务自动打开任务页（默认开；窄屏不自动开由使用方判断）。 */
   tasksAutoOpen: boolean
   /** IME 守卫：输入法组字期间的按键不冒泡给宿主快捷键（默认开）。 */
@@ -101,6 +103,7 @@ export const DEFAULT_SIDEBAR_PREFS: SidebarPrefs = Object.freeze({
   largeFileMB: 20,
   htmlNoSandbox: false,
   openInSidebar: true,
+  workspaceTools: true,
   tasksAutoOpen: true,
   imeGuard: true,
   customCss: '',
@@ -152,6 +155,7 @@ export function normalizeSidebarPrefs(raw: unknown): SidebarPrefs {
     largeFileMB: typeof mb === 'number' && Number.isFinite(mb) ? Math.min(LARGE_FILE_MB_MAX, Math.max(LARGE_FILE_MB_MIN, Math.round(mb))) : d.largeFileMB,
     htmlNoSandbox: bool(o.htmlNoSandbox, d.htmlNoSandbox),
     openInSidebar: bool(o.openInSidebar, d.openInSidebar),
+    workspaceTools: bool(o.workspaceTools, d.workspaceTools),
     tasksAutoOpen: bool(o.tasksAutoOpen, d.tasksAutoOpen),
     imeGuard: bool(o.imeGuard, d.imeGuard),
     customCss: typeof o.customCss === 'string' ? o.customCss.slice(0, CUSTOM_CSS_MAX) : d.customCss,

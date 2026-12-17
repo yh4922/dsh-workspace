@@ -372,6 +372,18 @@ describe('isLocalHostPath（allowLocalFiles 的路径判定，与 toRemotePath �
     expect(isLocalHostPath(b, '')).toBe(false)
   })
 
+  it('UNC 路径不触发 SMB 探测 —— realpath 一个不可达共享要等数秒', () => {
+    // Windows 解析 \\host\share 会先建 SMB 连接，共享不可达时 realpathSync.native 要等到超时
+    // （实测首次 5.4s）。这些判定在每次文件工具调用时都会走到，卡一下就是几秒。
+    // 用不存在的共享名做输入：只要实现里还留着对 UNC 的 realpath，这里就会明显变慢。
+    const startedAt = Date.now()
+    expect(isLocalHostPath(b, '\\\\no-such-host-xyz\\share\\a.txt')).toBe(true)
+    expect(isLocalHostPath(b, '\\\\no-such-host-xyz\\share\\dir\\b.txt')).toBe(true)
+    // 本机路径仍要拒绝：UNC 不 realpath 不能把判定改坏
+    expect(() => toRemotePath(b, '\\\\no-such-host-xyz\\share\\a.txt')).toThrow(/不能访问本机路径/)
+    expect(Date.now() - startedAt).toBeLessThan(500)
+  })
+
   it('占位目录内的 Windows 路径不算本机 —— 与 toRemotePath 的「映射回远程」例外一致', () => {
     expect(isLocalHostPath(b, path.join(b.localPath, 'src', 'a.ts'))).toBe(false)
     expect(isLocalHostPath(b, b.localPath)).toBe(false)

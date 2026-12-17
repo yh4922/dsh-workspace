@@ -467,6 +467,12 @@ export function toRemotePath(binding: RemoteBinding, input: string): string {
  */
 function localRelative(root: string, target: string): string | undefined {
   const real = (p: string): string => {
+    // UNC 路径不做 realpath：Windows 解析 \\\\host\\share 会先建一条 SMB 连接，共享不可达时要等
+    // 数秒才超时（实测首次 5.4s，后续走缓存才快）。这个函数在每次路径判定时都会被调用，
+    // 一个不存在的 \\\\srv\\share\\a.png 就足以让 present / read 卡住好几秒。
+    // UNC 不需要 realpath 也不会漏判：localRelative 只用来判断「是否在占位目录下」，
+    // 而占位目录是本机目录，UNC 路径无论如何都不会落在它下面（下面按字面比较即得 undefined）。
+    if (isUncPath(p)) return p
     try {
       return realpathSync.native(p)
     } catch {
@@ -491,8 +497,13 @@ function localRelative(root: string, target: string): string | undefined {
   return undefined
 }
 
+/** UNC 写法（\\\\host\\share\\...）。这类路径的一切探测都可能触发 SMB 连接。 */
+function isUncPath(p: string): boolean {
+  return p.startsWith('\\\\')
+}
+
 function isWindowsAbsolute(p: string): boolean {
-  return /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('\\\\')
+  return /^[a-zA-Z]:[\\/]/.test(p) || isUncPath(p)
 }
 
 /**

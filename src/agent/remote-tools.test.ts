@@ -227,10 +227,55 @@ describe('bash', () => {
     expect(renderBash({ ...base, exitCode: null, timedOut: true })).toBe('(no output)\n[timed out after 5ms]')
   })
 
-  it('后台运行、只读模式、缺少 description 均拒绝', async () => {
+  it('后台运行在未装配 jobs 时拒绝；只读模式、缺少 description 也拒绝', async () => {
+    // env 没有 jobs：保持旧行为，提示用 nohup 自己后台跑
     await expect(remoteBash(env, { command: 'x', description: 'd', run_in_background: true }, exec)).rejects.toThrow(/nohup/)
     await expect(remoteBash(env, { command: 'x', description: ' ' }, exec)).rejects.toThrow('invalid description')
     mode = 'read-only'
     await expect(remoteBash(env, { command: 'x', description: 'd' }, exec)).rejects.toThrow('read-only')
+  })
+
+  it('后台运行：交给 ctx.jobs 注册，返回 kind=background 与 jobId', async () => {
+    const specs: unknown[] = []
+    const withJobs = {
+      ...env,
+      jobs: {
+        start(spec: unknown) {
+          specs.push(spec)
+          return 'bash-bg-1'
+        }
+      }
+    } as typeof env
+    const v = await remoteBash(withJobs, { command: 'sleep 60', description: 'Long task', workdir: 'src', run_in_background: true }, exec)
+    expect(v).toEqual({ kind: 'background', jobId: 'bash-bg-1', cwd: '/srv/app/src' })
+    const spec = specs[0] as { kind: string; label: string; owner?: string; outputLimitBytes?: number }
+    expect(spec.kind).toBe('bash')
+    expect(spec.label).toBe('sleep 60')
+    // owner 决定完成通知唤醒哪个会话（测试替身的会话 id 是 s1）
+    expect(spec.owner).toBe('s1')
+    // 默认通知只内联 2KB，训练脚本的 traceback 会被截断，所以显式放大
+    expect(spec.outputLimitBytes).toBeGreaterThan(2048)
+  })
+
+  it('后台渲染必须带上 jobId 与日志路径 —— 否则模型不知道拿什么 id 去查', () => {
+    const text = renderBash({ kind: 'background', jobId: 'bash-xyz', cwd: '/srv/app' })
+    expect(text).toContain('bash-xyz')
+    expect(text).toContain('/tmp/dsh-jobs/bash-xyz.log')
+    expect(text).toContain('job_output')
+    expect(text).toContain('job_kill')
+  })
+
+  it('后台注册失败（并发上限）原样透传，不吞成通用错误', async () => {
+    const withJobs = {
+      ...env,
+      jobs: {
+        start() {
+          throw new Error('too many concurrent jobs for this owner')
+        }
+      }
+    } as typeof env
+    await expect(remoteBash(withJobs, { command: 'x', description: 'd', run_in_background: true }, exec)).rejects.toThrow(
+      /too many concurrent jobs/
+    )
   })
 })

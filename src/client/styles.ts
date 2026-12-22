@@ -394,6 +394,7 @@ export const CSS = `
   font-size: 11px; font-weight: 500; color: var(--dsw-alias-label-secondary); background: color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
 }
 .dshws-pill[data-tone="accent"] { color: var(--dsw-alias-state-business-primary); background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent); }
+.dshws-pill[data-tone="warn"] { color: var(--dsw-alias-state-warn-primary); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent); }
 .dshws-st {
   display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; flex-shrink: 0;
   border-radius: 4px; font: 700 10px/1 ui-monospace, Consolas, monospace;
@@ -506,6 +507,25 @@ export const CSS = `
 .dshws-bp-list { flex: 1; min-height: 0; overflow: auto; padding: 2px 0 6px; }
 .dshws-bp-list .dshws-git-section-head { background: var(--dsw-alias-bg-layer-1); }
 .dshws-git-branch-row[data-viewing="true"] { background: var(--dsw-alias-interactive-bg-active); }
+/* 仓库下拉（在分支选择器左边）：只占自身宽度，名字过长省略；弹层仍按整条工具栏宽度展开 */
+.dshws-rp { flex: 0 1 auto; max-width: 45%; }
+.dshws-rp .dshws-bp-trigger { margin-left: -4px; }
+.dshws-rp .dshws-bp-trigger[data-linked="true"] { color: var(--dsw-alias-state-business-primary); }
+.dshws-rp + .dshws-bp { border-left: 1px solid var(--dsw-alias-border-l2); padding-left: 4px; }
+.dshws-rp-title { flex: 1; min-width: 0; padding-left: 4px; font-size: 12.5px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dshws-rp-add {
+  display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 0; border-top: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 0 0 10px 10px; background: transparent; cursor: pointer; font-size: 12.5px; color: var(--dsw-alias-state-business-primary);
+}
+.dshws-rp-add:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.dshws-rp-add:disabled { color: var(--dsw-alias-label-dimmed); cursor: default; }
+.dshws-rp-browse { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.dshws-rp-browse .dshws-bp-list { min-height: 120px; }
+.dshws-rp-actions { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--dsw-alias-border-l2); }
+.dshws-rp-spacer { flex: 1; }
+.dshws-rp-primary { font-weight: 600; }
+/* 路径过长时保留末尾（最能区分仓库的部分） */
+.dshws-rp-pop .dshws-git-dir { margin-left: auto; min-width: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; }
 
 /* 分支行：左侧查看按钮 + 右侧「设为默认」图钉（悬停或已设为默认时显示） */
 .dshws-git-branch-row { display: flex; align-items: center; min-width: 0; }

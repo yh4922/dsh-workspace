@@ -4,6 +4,9 @@
 
 ## 未发布
 
+- 新增：Git 面板可关联其他仓库并下拉切换（侧栏、会话顶部、手机端抽屉）。顶部分支选择器左边是仓库下拉：第一项固定为工作区仓库，其后是本会话关联的外部仓库，末尾「关联仓库…」打开应用内目录浏览（本机列本机目录，远程只列同一台主机；可粘贴路径，桌面版选本机目录时另有「系统对话框…」）。选子目录自动定位到仓库根，不是仓库则拒绝，同根不重复添加，每个会话最多 20 个。关联仓库与工作区仓库能力一致（改动 / 提交 / 查看分支 / worktree / 历史 / 比较 / 打开编辑文件），「AI 改动」页签与文件树 Git 标记仍只跟工作区仓库；Agent 不感知这些仓库。
+- 关联列表、每个仓库的默认分支与上次选中的仓库按会话存在宿主（`~/.dsh/workspaces/git-links/<会话 id>.json`，新增网关方法 `gitRepos`），同时是安全白名单：`git` 调用对关联仓库只传 id，宿主按白名单解析根目录并校验与会话同一台机器；本机会话的文件读写 / 预览放行关联仓库，远程预览令牌可绑定关联仓库根。浏览器里旧的「会话默认分支」（`dshws.git.defaultRef.*`）首次加载时迁到宿主并删除本地这条；宿主为旧版（无 `gitRepos`）时退回原单仓库行为。已删除会话的记录在每个进程首次用到时清理（宿主没有会话删除事件）。
+
 ## 0.15.0（2026-12-14）
 
 - 兼容 DSH 0.3.0：`peerDependencies` 里 `@deepseek-ai/dsh-*` 的范围追加 `|| ^0.3.0-rc.1`。此前宿主以 `incompatible-version` 拒载整个插件，侧栏「远程工作区」入口、主页面、右侧栏标签与「添加工作区」接管全部消失；插件用到的插槽（`sidebar.panellist`、`main`、`sidebar.workspaces.directoryFlow`、`conversation.hero.workspace.directoryFlow`、`sidebar.right.pane.tab`）、服务（`sidebarRightTabs`、`contextMenus`、`layout`）与工具注册表接口（`tools.get(name, scope)` / `register` / `restrict`）在 0.3.0 中仍然存在。

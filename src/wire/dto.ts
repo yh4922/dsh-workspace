@@ -249,6 +249,8 @@ export interface MethodIO {
   memory: [MemoryInput, MemoryOutputs[MemoryOp]]
   /** 局域网访问（远程访问）：单方法按 op 分派，每个 op 都返回最新状态。 */
   lan: [LanInput, LanOutput]
+  /** Git 面板的仓库列表（工作区仓库 + 本会话关联的外部仓库）与面板偏好：单方法按 op 分派。 */
+  gitRepos: [GitReposInput, GitReposOutput]
 }
 
 export interface LocalListOutput {
@@ -281,8 +283,40 @@ export type GitOp =
   | { op: 'branchCommit'; ref: string; message: string }
   | { op: 'createBranch'; name: string; from: string }
 
-/** worktree：分支检出在另一个 git 工作目录时，在那个目录里执行（网关校验属于同一仓库）。 */
-export type GitInput = { hostId: string; root: string; worktree?: string } & GitOp
+/**
+ * worktree：分支检出在另一个 git 工作目录时，在那个目录里执行（网关校验属于同一仓库）。
+ * repo：本会话关联的外部仓库 id（缺省或 'workspace' = 工作区仓库）；非工作区仓库时必须带 sessionId，
+ * 宿主按会话白名单解析出仓库根，root 字段此时被忽略。
+ */
+export type GitInput = { hostId: string; root: string; worktree?: string; sessionId?: string; repo?: string } & GitOp
+
+/** Git 面板的一个仓库。root：远程为 SFTP 视角，本机为本地 POSIX 形式（/C:/x）—— 与工作区路径同一写法。 */
+export interface GitRepoView {
+  id: string
+  root: string
+  /** 目录名（下拉里显示）。 */
+  name: string
+  /** 仅 check 时给出：目录仍存在且仍是 git 仓库。 */
+  available?: boolean
+}
+
+export type GitReposInput =
+  | { sessionId: string; op: 'list'; check?: boolean }
+  /** path：远程为该会话主机上的路径（SFTP 或 SSH 视角），本机为原生或本地 POSIX 形式。 */
+  | { sessionId: string; op: 'link'; path: string }
+  | { sessionId: string; op: 'unlink'; repo: string }
+  /** defaultRef.ref = null 表示清除；只传要改的字段。 */
+  | { sessionId: string; op: 'prefs'; defaultRef?: { repo: string; ref: string | null }; lastRepo?: string; migrated?: boolean }
+
+export interface GitReposOutput {
+  /** 第一项固定为工作区仓库（id = 'workspace'）。 */
+  repos: GitRepoView[]
+  defaultRefs: Record<string, string>
+  lastRepo: string | null
+  migrated: boolean
+  /** link：本次关联（或命中已有）的仓库 id。 */
+  linked?: { repo: string; existed: boolean }
+}
 
 export interface RemoteWorkspaceView {
   /** 本地占位目录。 */

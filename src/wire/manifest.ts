@@ -193,7 +193,29 @@ const INPUTS: Record<MethodName, z.ZodType> = {
     })
     .strict(),
   memory: memorySchema(),
-  lan: lanSchema()
+  lan: lanSchema(),
+  gitRepos: gitReposSchema()
+}
+
+/** Git 面板仓库列表 / 关联 / 偏好。路径是否可关联由网关在宿主上校验（必须是 git 仓库、与会话同一主机）。 */
+function gitReposSchema() {
+  const sessionId = z.string().min(1).max(256)
+  const repo = z.string().min(1).max(64).regex(/^[a-z0-9]+$/)
+  const ref = z.string().min(1).max(255).regex(/^refs\/(heads|remotes|tags)\/.+$/)
+  return z.discriminatedUnion('op', [
+    z.object({ sessionId, op: z.literal('list'), check: z.boolean().optional() }).strict(),
+    z.object({ sessionId, op: z.literal('link'), path: z.string().min(1).max(4096) }).strict(),
+    z.object({ sessionId, op: z.literal('unlink'), repo }).strict(),
+    z
+      .object({
+        sessionId,
+        op: z.literal('prefs'),
+        defaultRef: z.object({ repo, ref: ref.nullable() }).strict().optional(),
+        lastRepo: repo.optional(),
+        migrated: z.boolean().optional()
+      })
+      .strict()
+  ])
 }
 
 /** 局域网访问各 op 的输入校验（严格模式）。localKey 是否匹配由 LanService 判断。 */
@@ -333,7 +355,13 @@ function gitSchema() {
   const hash = z.string().regex(/^[0-9a-f]{7,64}$/)
   // 查看分支用：只接受 HEAD 或完整引用名（宿主端再用 isViewableRef + rev-parse 校验一次）。
   const ref = z.string().min(1).max(255).regex(/^(HEAD|refs\/(heads|remotes|tags)\/.+)$/)
-  const base = { hostId: id, root: remotePath, worktree: remotePath.optional() }
+  const base = {
+    hostId: id,
+    root: remotePath,
+    worktree: remotePath.optional(),
+    sessionId: z.string().min(1).max(256).optional(),
+    repo: z.string().min(1).max(64).regex(/^[a-z0-9]+$/).optional()
+  }
   return z.discriminatedUnion('op', [
     z.object({ ...base, op: z.literal('status') }),
     z.object({ ...base, op: z.literal('log'), skip: z.number().int().min(0).max(1_000_000), limit: z.number().int().min(1).max(1000), ref: ref.optional() }),

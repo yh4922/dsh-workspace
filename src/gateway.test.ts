@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { EventEmitter } from 'node:events'
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -835,6 +836,53 @@ describe('本地工作区（hostId = local:<会话 id>）', () => {
     await expectCode(gw.openExternalUrl({ url: 'file:///C:/Windows/System32/calc.exe' }), ERROR_CODES.failed)
     await expectCode(gw.openExternalUrl({ url: 'ms-msdt:/id' }), ERROR_CODES.failed)
     await expectCode(gw.openExternalUrl({ url: 'myapp://open?x=1' }), ERROR_CODES.failed)
+  })
+
+  it('gitRepos：关联本机外部仓库（子目录定位到仓库根、去重、非仓库拒绝），git 只认白名单', async () => {
+    const ws = mkdtempSync(path.join(tmpdir(), 'dshws-gw-ws-'))
+    const other = mkdtempSync(path.join(tmpdir(), 'dshws-gw-other-'))
+    const plain = mkdtempSync(path.join(tmpdir(), 'dshws-gw-plain-'))
+    const g = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' })
+    g(other, 'init', '-q')
+    mkdirSync(path.join(other, 'sub'))
+    writeFileSync(path.join(other, 'sub', 'f.txt'), 'x')
+    rt.host.sessions = { get: (id) => (id === 's1' || id === 's2' ? { header: { cwd: ws } } : undefined) }
+    const lp = (p: string): string => (process.platform === 'win32' ? `/${p.replace(/\\/g, '/')}` : p)
+    const otherRoot = lp(realpathSync(other))
+
+    const first = await gw.gitRepos({ sessionId: 's1', op: 'link', path: path.join(other, 'sub') })
+    expect(first.linked?.existed).toBe(false)
+    const repo = first.linked!.repo
+    expect(first.repos.map((r) => r.id)).toEqual(['workspace', repo])
+    expect(first.repos[1]!.root.toLowerCase()).toBe(otherRoot.toLowerCase())
+    expect(first.lastRepo).toBe(repo)
+    expect((await gw.gitRepos({ sessionId: 's1', op: 'link', path: other })).linked).toEqual({ repo, existed: true })
+    expect((await gw.gitRepos({ sessionId: 's1', op: 'link', path: ws })).linked).toEqual({ repo: 'workspace', existed: true }) // 工作区本身不是仓库也视为工作区
+    await expect(gw.gitRepos({ sessionId: 's1', op: 'link', path: plain })).rejects.toThrow(/不是 git 仓库/)
+
+    // git：关联仓库能执行；别的会话、未登记的 id、主机不一致都拒绝
+    const st = (await gw.git({ hostId: 'local:s1', root: '/ignored', sessionId: 's1', repo, op: 'status' })) as { isRepo: boolean }
+    expect(st.isRepo).toBe(true)
+    await expect(gw.git({ hostId: 'local:s2', root: '/x', sessionId: 's2', repo, op: 'status' })).rejects.toThrow(/不存在或已被移除/)
+    await expect(gw.git({ hostId: 'local:s2', root: '/x', sessionId: 's1', repo, op: 'status' })).rejects.toThrow(/同一台机器/)
+    await expect(gw.git({ hostId: 'local:s1', root: '/x', repo, op: 'status' })).rejects.toThrow(/缺少会话 id/)
+
+    // 本机文件通道放行关联仓库内的文件
+    expect((await gw.sftpRead({ hostId: 'local:s1', path: `${lp(realpathSync(other))}/sub/f.txt` })).content).toBe('x')
+
+    // 偏好与可用性
+    const prefs = await gw.gitRepos({ sessionId: 's1', op: 'prefs', defaultRef: { repo, ref: 'refs/heads/main' }, lastRepo: 'workspace', migrated: true })
+    expect(prefs).toMatchObject({ defaultRefs: { [repo]: 'refs/heads/main' }, lastRepo: 'workspace', migrated: true })
+    rmSync(path.join(other, '.git'), { recursive: true, force: true })
+    expect((await gw.gitRepos({ sessionId: 's1', op: 'list', check: true })).repos[1]!.available).toBe(false)
+
+    // 移除只删记录；工作区仓库不能移除
+    await expect(gw.gitRepos({ sessionId: 's1', op: 'unlink', repo: 'workspace' })).rejects.toThrow(/不能移除/)
+    const after = await gw.gitRepos({ sessionId: 's1', op: 'unlink', repo })
+    expect(after.repos.map((r) => r.id)).toEqual(['workspace'])
+    expect(after.defaultRefs).toEqual({})
+    expect(readFileSync(path.join(other, 'sub', 'f.txt'), 'utf8')).toBe('x')
+    for (const d of [ws, other, plain]) rmSync(d, { recursive: true, force: true })
   })
 })
 describe('任务页（tasksSubagentLive / tasksWorkflowRuns / teamsTask*）', () => {

@@ -366,6 +366,17 @@ export class GitRepo {
     return `${worktreeTop.replace(/[\\/]+$/, '')}${rel}`
   }
 
+  /**
+   * 工作目录所在仓库的根（git 输出的形式，去掉末尾斜杠）；不是 git 仓库 / 目录不存在时为 undefined。
+   * 关联外部仓库时用它把「选中的子目录」定位到仓库根，并据此去重。
+   */
+  async topLevel(): Promise<string | undefined> {
+    const r = await this.run(['rev-parse', '--show-toplevel'])
+    const top = r.stdout.trim()
+    if (r.code !== 0 || top === '') return undefined
+    return top.replace(/[\\/]+$/, '') || '/'
+  }
+
   /** 某路径是不是本仓库某个工作目录（含映射后的子目录）：网关据此允许在该目录执行 git。 */
   async isOwnWorktree(path: string): Promise<boolean> {
     const k = (p: string): string => this.runner.pathKey(p.replace(/[\\/]+$/, ''))

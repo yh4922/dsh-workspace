@@ -24,6 +24,10 @@ import { insideRoot, previewUrl } from './preview-route.js'
 import { GitError, RemoteGit } from './git/remote-git.js'
 import { LocalBrowseError, listLocalDirectory, makeLocalDirectory } from './local/browse.js'
 import { fromLocalPosix, isLocalId, localReader, toLocalPosix } from './local/local-fs.js'
+import { LOCAL_ID_PREFIX, sessionOfLocalId } from './local/local-fs.js'
+import { LOCAL_LINK_HOST, WORKSPACE_REPO, type GitLink } from './git/links.js'
+import type { GitRepoView, GitReposOutput } from './wire/dto.js'
+import { realpath, stat } from 'node:fs/promises'
 import { LocalGit } from './local/local-git.js'
 import type { GitRepo } from './git/remote-git.js'
 import type { RemoteFs } from './sftp/remote-fs.js'
@@ -57,6 +61,25 @@ function localRemote(error: unknown): unknown {
 
 /** 新建主机测试时的临时 id（不会进入保险箱）。 */
 const DRAFT_ID = '__draft__'
+
+/** 本机路径比较键：Windows 不区分大小写。 */
+function localKey(p: string): string {
+  const r = path.resolve(p)
+  return process.platform === 'win32' ? r.toLowerCase() : r
+}
+
+/** 路径最后一段（下拉里显示的仓库名）。 */
+function baseName(p: string): string {
+  const parts = p.split(/[\\/]+/).filter((s) => s !== '')
+  return parts[parts.length - 1] ?? p
+}
+
+/**
+ * 会话的 Git 仓库上下文（全部由宿主按会话 cwd 推导，不信浏览器）：
+ * - 本机：root 为原生路径
+ * - 远程：root 为 SFTP 视角，execRoot 为 exec 视角
+ */
+type RepoContext = { local: true; root: string } | { local: false; hostId: string; root: string; execRoot: string; prefix: string }
 
 /** 编辑器资源分段大小（字符数）。 */
 const ASSET_CHUNK_CHARS = 512 * 1024
@@ -738,11 +761,18 @@ export class WorkspaceGateway extends RemoteService {
    * Git 仓库面板。只允许在工作区根目录里执行，浏览器不能拿任意目录让宿主跑 git：
    * - 远程：根目录必须是该主机已登记的远程工作区
    * - 本地（hostId = local:<sessionId>）：根目录由宿主按会话 cwd 推导，忽略浏览器传的 root
+   * - 关联的外部仓库（repo ≠ workspace）：只认本会话白名单（gitRepos link 登记过的），忽略浏览器传的 root
    * 改动类操作（暂存 / 丢弃 / 提交 / 切换分支）写连接日志，事后可查。
    */
   git(input: In<'git'>): Out<'git'> {
     return this.guard(async () => {
-      if (isLocalId(input.hostId)) return await this.localGit(input)
+      if (input.repo !== undefined && input.repo !== WORKSPACE_REPO) {
+        const { link, local } = await this.requireLink(input.sessionId, input.repo, input.hostId)
+        if (local) return await this.localGit(input, link.root, '[关联] ')
+        const view = await this.rt.paths.view(link.hostId)
+        return await this.remoteGit(input, link.hostId, link.root, link.execRoot ?? view.toExec(link.root), '[关联] ')
+      }
+      if (isLocalId(input.hostId)) return await this.localGit(input, (await this.rt.localScope(input.hostId)).root, '')
       const hostId = this.requireHost(input.hostId)
       const root = normalizeRemotePath(input.root)
       const binding = this.rt.bindings.list().find((b) => b.hostId === hostId && b.remotePath === root)
@@ -751,48 +781,193 @@ export class WorkspaceGateway extends RemoteService {
       }
       // 浏览器传的是 SFTP 视角，git 跑在 exec 里（issue #17）：进出各换一次视角。
       const view = await this.rt.paths.view(hostId)
-      const execRoot = binding.execPath ?? view.toExec(root)
-      const rootGit = new RemoteGit(this.rt, hostId, execRoot)
-      // 在「另一个 git 工作目录」里执行（分支检出在那里）：只允许本仓库自己的工作目录，由 git 列出为准。
-      let git: GitRepo = rootGit
-      let where = execRoot
-      if (input.worktree !== undefined && normalizeRemotePath(input.worktree) !== root) {
-        where = execFromEither(view.prefix, normalizeRemotePath(input.worktree))
-        if (!(await rootGit.isOwnWorktree(where))) throw new Error(`不是该仓库的工作目录：${where}`)
-        git = new RemoteGit(this.rt, hostId, where)
-      }
-      const result = await this.gitOp(git, input, hostId, where)
-      // 分支检出所在目录：换回 SFTP 视角，前端据此列目录 / 打开文件。
-      if (input.op === 'branchInfo') {
-        const info = result as { worktreePath?: string }
-        if (info.worktreePath !== undefined) return { ...info, worktreePath: sftpFromEither(view.prefix, info.worktreePath) }
-      }
-      return result
+      return await this.remoteGit(input, hostId, root, binding.execPath ?? view.toExec(root), '')
     })
   }
 
-  /** 本地工作区的 git：路径在线上是本地 POSIX 形式（/C:/x），这里与原生路径互转。 */
-  private async localGit(input: In<'git'>): Promise<unknown> {
-    const scope = await this.rt.localScope(input.hostId)
-    const rootGit = new LocalGit(scope.root)
+  /** 远程仓库（工作区或关联仓库）：root 为 SFTP 视角，execRoot 为 exec 视角；调用方已校验允许在这里执行。 */
+  private async remoteGit(input: In<'git'>, hostId: string, root: string, execRoot: string, tag: string): Promise<unknown> {
+    const view = await this.rt.paths.view(hostId)
+    const rootGit = new RemoteGit(this.rt, hostId, execRoot)
+    // 在「另一个 git 工作目录」里执行（分支检出在那里）：只允许本仓库自己的工作目录，由 git 列出为准。
     let git: GitRepo = rootGit
-    let where = scope.root
+    let where = execRoot
+    if (input.worktree !== undefined && normalizeRemotePath(input.worktree) !== root) {
+      where = execFromEither(view.prefix, normalizeRemotePath(input.worktree))
+      if (!(await rootGit.isOwnWorktree(where))) throw new Error(`不是该仓库的工作目录：${where}`)
+      git = new RemoteGit(this.rt, hostId, where)
+    }
+    const result = await this.gitOp(git, input, hostId, `${tag}${where}`)
+    // 分支检出所在目录：换回 SFTP 视角，前端据此列目录 / 打开文件。
+    if (input.op === 'branchInfo') {
+      const info = result as { worktreePath?: string }
+      if (info.worktreePath !== undefined) return { ...info, worktreePath: sftpFromEither(view.prefix, info.worktreePath) }
+    }
+    return result
+  }
+
+  /** 本地仓库（工作区或关联仓库，root 为原生路径）：路径在线上是本地 POSIX 形式（/C:/x），这里与原生路径互转。 */
+  private async localGit(input: In<'git'>, root: string, tag: string): Promise<unknown> {
+    const rootGit = new LocalGit(root)
+    let git: GitRepo = rootGit
+    let where = root
     if (input.worktree !== undefined) {
       const wt = fromLocalPosix(input.worktree)
-      const same = process.platform === 'win32' ? wt.toLowerCase() === scope.root.toLowerCase() : wt === scope.root
+      const same = localKey(wt) === localKey(root)
       if (!same) {
         if (!(await rootGit.isOwnWorktree(wt))) throw new Error(`不是该仓库的工作目录：${input.worktree}`)
         git = new LocalGit(wt)
         where = wt
       }
     }
-    const result = await this.gitOp(git, input, '', where)
+    const result = await this.gitOp(git, input, '', `${tag}${where}`)
     // 分支检出所在目录：换回线上的本地 POSIX 形式，前端据此列目录 / 打开文件。
     if (input.op === 'branchInfo') {
       const info = result as { worktreePath?: string }
       if (info.worktreePath !== undefined) return { ...info, worktreePath: toLocalPosix(info.worktreePath) }
     }
     return result
+  }
+
+  private async repoContext(sessionId: string): Promise<RepoContext> {
+    const binding = this.rt.bindings.resolve(await this.sessionCwd(sessionId))
+    if (binding === undefined) return { local: true, root: (await this.rt.localScope(`${LOCAL_ID_PREFIX}${sessionId}`)).root }
+    const hostId = this.requireHost(binding.hostId)
+    const view = await this.rt.paths.view(hostId)
+    return { local: false, hostId, root: binding.remotePath, execRoot: binding.execPath ?? view.toExec(binding.remotePath), prefix: view.prefix }
+  }
+
+  /**
+   * 关联仓库的执行许可：必须是本会话登记过的，且与会话同一台机器、与本次调用的主机一致。
+   * 会话后来换了工作区（cwd 变了）时，旧主机上的关联一律拒绝。
+   */
+  private async requireLink(sessionId: string | undefined, repo: string, hostId: string): Promise<{ link: GitLink; local: boolean }> {
+    if (sessionId === undefined) throw new Error('关联仓库缺少会话 id。')
+    const link = this.rt.gitLinks.get(sessionId, repo)
+    if (link === undefined) throw new Error('该关联仓库不存在或已被移除，请刷新。')
+    const ctx = await this.repoContext(sessionId)
+    if (link.hostId === LOCAL_LINK_HOST) {
+      if (!ctx.local || !isLocalId(hostId) || sessionOfLocalId(hostId) !== sessionId) throw new Error('关联仓库与当前会话不在同一台机器上。')
+      return { link, local: true }
+    }
+    if (ctx.local || ctx.hostId !== link.hostId || hostId !== link.hostId) throw new Error('关联仓库与当前会话不在同一台机器上。')
+    return { link, local: false }
+  }
+
+  /** 当前会话可见的关联项（同一台机器上的）。 */
+  private linksFor(sessionId: string, ctx: RepoContext): GitLink[] {
+    const host = ctx.local ? LOCAL_LINK_HOST : ctx.hostId
+    return this.rt.gitLinks.read(sessionId).links.filter((l) => l.hostId === host)
+  }
+
+  private async reposOutput(sessionId: string, ctx: RepoContext, check: boolean): Promise<GitReposOutput> {
+    const view = (root: string): string => (ctx.local ? toLocalPosix(root) : root)
+    const links = this.linksFor(sessionId, ctx)
+    const repos: GitRepoView[] = [{ id: WORKSPACE_REPO, root: view(ctx.root), name: baseName(ctx.root) }]
+    const availability = check
+      ? await Promise.all(
+          links.map((l) =>
+            (ctx.local ? new LocalGit(l.root) : new RemoteGit(this.rt, ctx.hostId, l.execRoot ?? execFromEither(ctx.prefix, l.root)))
+              .topLevel()
+              .then((t) => t !== undefined, () => false)
+          )
+        )
+      : []
+    links.forEach((l, i) => repos.push({ id: l.id, root: view(l.root), name: baseName(l.root), ...(check ? { available: availability[i] } : {}) }))
+    const data = this.rt.gitLinks.read(sessionId)
+    const ids = new Set(repos.map((r) => r.id))
+    return {
+      repos,
+      defaultRefs: Object.fromEntries(Object.entries(data.defaultRefs).filter(([k]) => ids.has(k))),
+      lastRepo: data.lastRepo !== undefined && ids.has(data.lastRepo) ? data.lastRepo : null,
+      migrated: data.migrated === true
+    }
+  }
+
+  /**
+   * 关联：选中的目录定位到仓库根（子目录也行），不是仓库就拒绝；与工作区仓库或已有关联同根时不新增。
+   * 返回仓库 id（工作区仓库为 workspace）。
+   */
+  private async linkRepo(sessionId: string, ctx: RepoContext, raw: string): Promise<{ repo: string; existed: boolean }> {
+    if (ctx.local) {
+      const native = process.platform === 'win32' && !/^[A-Za-z]:[\\/]?/.test(raw) ? fromLocalPosix(raw) : path.resolve(raw)
+      const dir = await realpath(native).catch(() => undefined)
+      if (dir === undefined || !(await stat(dir)).isDirectory()) throw new Error(`目录不存在：${raw}`)
+      if (localKey(dir) === localKey(ctx.root)) return { repo: WORKSPACE_REPO, existed: true }
+      const top = await new LocalGit(dir).topLevel()
+      if (top === undefined) throw new Error(`不是 git 仓库：${raw}`)
+      const root = path.resolve(top)
+      const wsTop = await new LocalGit(ctx.root).topLevel().catch(() => undefined)
+      if ([ctx.root, wsTop].some((w) => w !== undefined && localKey(w) === localKey(root))) return { repo: WORKSPACE_REPO, existed: true }
+      const { link, existed } = this.rt.gitLinks.add(sessionId, { hostId: LOCAL_LINK_HOST, root }, localKey)
+      if (!existed) this.rt.log.info('', 'git', `关联本机仓库：${root}`)
+      return { repo: link.id, existed }
+    }
+    const sftpDir = normalizeRemotePath(raw)
+    if (sftpFromEither(ctx.prefix, sftpDir) === ctx.root) return { repo: WORKSPACE_REPO, existed: true }
+    const execDir = execFromEither(ctx.prefix, sftpDir)
+    const top = await new RemoteGit(this.rt, ctx.hostId, execDir).topLevel()
+    if (top === undefined) throw new Error(`不是 git 仓库或目录不存在：${raw}`)
+    const root = sftpFromEither(ctx.prefix, top)
+    const wsTop = await new RemoteGit(this.rt, ctx.hostId, ctx.execRoot).topLevel().catch(() => undefined)
+    if (root === ctx.root || (wsTop !== undefined && top === wsTop)) return { repo: WORKSPACE_REPO, existed: true }
+    const { link, existed } = this.rt.gitLinks.add(sessionId, { hostId: ctx.hostId, root, ...(top !== root ? { execRoot: top } : {}) }, (p) => p)
+    if (!existed) this.rt.log.info(ctx.hostId, 'git', `关联远程仓库：${root}`)
+    return { repo: link.id, existed }
+  }
+
+  /** Git 面板仓库列表与偏好（见 wire/dto.ts GitReposInput）。 */
+  gitRepos(input: In<'gitRepos'>): Out<'gitRepos'> {
+    return this.guard(async () => {
+      this.sweepGitLinks()
+      const ctx = await this.repoContext(input.sessionId)
+      const store = this.rt.gitLinks
+      switch (input.op) {
+        case 'list':
+          return await this.reposOutput(input.sessionId, ctx, input.check === true)
+        case 'link': {
+          const linked = await this.linkRepo(input.sessionId, ctx, input.path)
+          store.update(input.sessionId, (d) => {
+            d.lastRepo = linked.repo
+          })
+          return { ...(await this.reposOutput(input.sessionId, ctx, false)), linked }
+        }
+        case 'unlink':
+          if (input.repo === WORKSPACE_REPO) throw new Error('工作区仓库不能移除。')
+          store.remove(input.sessionId, input.repo)
+          return await this.reposOutput(input.sessionId, ctx, false)
+        case 'prefs':
+          store.update(input.sessionId, (d) => {
+            if (input.defaultRef !== undefined) {
+              if (input.defaultRef.ref === null) delete d.defaultRefs[input.defaultRef.repo]
+              else d.defaultRefs[input.defaultRef.repo] = input.defaultRef.ref
+            }
+            if (input.lastRepo !== undefined) d.lastRepo = input.lastRepo
+            if (input.migrated === true) d.migrated = true
+          })
+          return await this.reposOutput(input.sessionId, ctx, false)
+      }
+    })
+  }
+
+  private gitLinksSwept = false
+  /**
+   * 清理已删除会话的关联记录。宿主没有提供会话删除事件，改为每个进程第一次用到时扫一遍：
+   * 只在持久化服务明确查不到该会话时删除（服务缺席或查询出错都保留，宁可残留也不误删）。
+   */
+  private sweepGitLinks(): void {
+    const persistence = this.rt.host.sessionPersistence
+    if (this.gitLinksSwept || persistence === undefined) return
+    this.gitLinksSwept = true
+    void (async () => {
+      for (const id of this.rt.gitLinks.sessions()) {
+        try {
+          if (this.rt.host.sessions?.get(id) === undefined && (await persistence.stat(id)) === undefined) this.rt.gitLinks.drop(id)
+        } catch {
+          /* 见方法注释 */
+        }
+      }
+    })()
   }
 
   private async gitOp(git: GitRepo, input: In<'git'>, hostId: string, where: string): Promise<unknown> {
@@ -1073,6 +1248,13 @@ export class WorkspaceGateway extends RemoteService {
       let root = bound
         .filter((b) => insideRoot(b.remotePath, target))
         .sort((a, b) => b.remotePath.length - a.remotePath.length)[0]?.remotePath
+      // Git 面板里关联的外部仓库（用户在某个会话里登记过的白名单）：令牌只绑定那个仓库根。
+      if (root === undefined) {
+        root = this.rt.gitLinks
+          .rootsOnHost(hostId)
+          .filter((r) => insideRoot(r, target))
+          .sort((a, b) => b.length - a.length)[0]
+      }
       // 也允许远程工作区仓库自己的其他 git 工作目录（分支检出在那里时，远程 Git 面板在那里预览）；
       // 由 git 列出为准，令牌只绑定那个工作目录。
       if (root === undefined) {

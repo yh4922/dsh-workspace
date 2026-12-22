@@ -16,6 +16,7 @@ import { createPathViews, type PathViews } from './ssh/path-view.js'
 import { PrefsStore } from './prefs.js'
 import { BindingStore } from './workspace/bindings.js'
 import { PreimageStore } from './agent/preimages.js'
+import { GitLinkStore, LOCAL_LINK_HOST } from './git/links.js'
 import { PreviewGrants } from './preview-route.js'
 import { autoUnlockFile, pluginRoot, terminalsFile } from './paths.js'
 import { AutoUnlockStore, type KeyProtector } from './vault/auto-unlock.js'
@@ -65,6 +66,8 @@ export interface WorkspaceRuntime {
   readonly bindings: BindingStore
   /** 远程写入前的原内容存档。 */
   readonly preimages: PreimageStore
+  /** Git 面板：每个会话关联的外部仓库（同时是 git / 本机文件操作的白名单）。 */
+  readonly gitLinks: GitLinkStore
   /** HTML 预览令牌（进程内存，插件重载即失效）。 */
   readonly previews: PreviewGrants
   /** 自动解锁（本机记住主密钥）。 */
@@ -189,6 +192,7 @@ export function createRuntime(config: RuntimeConfig, overrides: RuntimeOverrides
   })
   const bindings = new BindingStore()
   const preimages = new PreimageStore()
+  const gitLinks = new GitLinkStore()
   const previews = new PreviewGrants()
   const autoUnlock = new AutoUnlockStore(autoUnlockFile, overrides.keyProtector)
   // 自动解锁失败（换了 Windows 账号、改过主密码、文件损坏）不影响使用：记日志，回到手动输入主密码。
@@ -202,7 +206,7 @@ export function createRuntime(config: RuntimeConfig, overrides: RuntimeOverrides
       log.warn('', 'vault', `自动解锁失败：${error instanceof Error ? error.message : String(error)}`)
     }
   })()
-  const partial = { config, log, vault, knownHosts, pool, resolveHost, prefs, web, host, updater, bindings, preimages, previews, autoUnlock, autoUnlockReady } as Omit<
+  const partial = { config, log, vault, knownHosts, pool, resolveHost, prefs, web, host, updater, bindings, preimages, gitLinks, previews, autoUnlock, autoUnlockReady } as Omit<
     WorkspaceRuntime,
     'terminals' | 'files' | 'paths' | 'localFiles' | 'localScope' | 'dispose' | 'memory'
   >
@@ -232,7 +236,12 @@ export function createRuntime(config: RuntimeConfig, overrides: RuntimeOverrides
     const root = await realpath(cwd)
     return {
       root,
-      extraRoots: async () => (await new LocalGit(root).worktreeRoots().catch(() => [])).map((p) => path.resolve(p))
+      // 同仓库的其他 git 工作目录 + 本会话关联的本机仓库（及其工作目录）：Git 面板在这些目录里打开 / 编辑 / 预览文件。
+      extraRoots: async () => {
+        const linked = gitLinks.read(sessionId).links.filter((l) => l.hostId === LOCAL_LINK_HOST).map((l) => l.root)
+        const lists = await Promise.all([root, ...linked].map((r) => new LocalGit(r).worktreeRoots().catch(() => [] as string[])))
+        return [...linked, ...lists.flat()].map((p) => path.resolve(p))
+      }
     }
   }
   const localFiles = new LocalFs(localScope, log, () => prefs.get().ignore)

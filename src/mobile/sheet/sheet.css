@@ -167,3 +167,11 @@
 }
 .m-sheet-hint span { flex: 1; min-width: 0; }
 .m-sheet-frame { flex: 1; min-height: 0; width: 100%; border: 0; background: var(--frame-bg); }
+
+/* Git 面板仓库下拉：窄屏让出空间给分支名，行与按钮放大到可点按的高度；路径框用 16px 避免 iOS 聚焦时自动放大 */
+.m-sheet .dshws-rp { max-width: 40%; }
+.m-sheet .dshws-rp-pop .dshws-git-branch { min-height: 40px; }
+.m-sheet .dshws-rp-add { height: 44px; font-size: 14px; }
+.m-sheet .dshws-rp-actions { padding: 8px var(--page-x); gap: 10px; }
+.m-sheet .dshws-rp-actions .dshws-link-btn { font-size: 14px; padding: 6px 8px; }
+.m-sheet .dshws-rp-browse .dshws-input { font-size: 16px; height: 34px; }

@@ -12,7 +12,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState, type Mou
 import { Split } from './Split.js'
 import { rowButtonProps } from './row-activate.js'
 import { NOTE_HEIGHT, ROW_HEIGHT, SECTION_HEIGHT, VirtualList } from './VirtualList.js'
-import { getDefaultRef, setDefaultRef } from './git-default.js'
+import { GitRepoSwitch, type GitBodyRepo } from './GitRepoPicker.js'
 import { EmptyState, FileIcon, IconBack, IconBranch, IconButton, IconChevron, IconCloud, IconCommit, IconEye, IconFolder, IconMinus, IconPin, IconPlus, IconRefresh, IconSubmodule, IconTag, IconUndo, StatusBadge } from './ui.js'
 import type { GitBranch, GitChangedFile, GitCommit, GitFileStatus, GitStatus, GitTreeEntry } from '../../git/parse.js'
 import type { BranchInfo, DiffSides, DiffTarget } from '../../git/remote-git.js'
@@ -74,11 +74,27 @@ function relTime(ms: number): string {
   return new Date(ms).toLocaleDateString()
 }
 
+/**
+ * Git 面板入口：外层管理「当前查看的仓库」（工作区仓库 / 本会话关联的外部仓库，见 GitRepoPicker），
+ * 内层按仓库 id 设 key —— 切换仓库时整个面板状态（查看的分支、diff、缓存的 status）自然重置。
+ */
 export function GitTab(props: SidebarBodyProps) {
-  const { t, api, index, sessionId } = props
+  return <GitRepoSwitch {...props} render={(repo) => <GitTabBody key={repo.id} {...props} repo={repo} />} />
+}
+
+function GitTabBody(props: SidebarBodyProps & { repo: GitBodyRepo }) {
+  const { t, api, index, sessionId, repo: repoCtl } = props
   const [, setVersion] = useState(0)
   useEffect(() => index.subscribe(() => setVersion((v) => v + 1)), [index])
-  const workspace = index.workspaceFor(sessionId)
+  const baseWorkspace = index.workspaceFor(sessionId)
+  // 关联的外部仓库：同一台机器（hostId 不变），只是仓库根换了 —— 面板里所有「工作区根」都换成它。
+  const linked = repoCtl.id !== 'workspace' && repoCtl.root !== undefined
+  const workspace = useMemo(
+    () => (baseWorkspace !== undefined && linked ? { ...baseWorkspace, remotePath: repoCtl.root as string, title: repoCtl.name ?? baseWorkspace.title } : baseWorkspace),
+    [baseWorkspace, linked, repoCtl.root, repoCtl.name]
+  )
+  /** 「AI 改动」只针对工作区仓库（按会话 cwd 统计），关联仓库下不显示。 */
+  const aiEnabled = !linked
   const support = useLocalSupport(api, workspace?.local === true)
   // 依赖用主机 + 目录这两个字符串，而不是 workspace 对象：对象换了但内容没变时，
   // 不应让 call / refresh 等回调变化 —— 它们一变就会触发重载并清掉右侧已打开的预览。
@@ -92,11 +108,13 @@ export function GitTab(props: SidebarBodyProps) {
       return (await api.call('git', {
         hostId: wsHost,
         root: wsRoot,
+        // 关联仓库：宿主只认会话白名单里的 id，root 被忽略。
+        ...(linked ? { sessionId, repo: repoCtl.id } : {}),
         ...(worktree !== undefined ? { worktree } : {}),
         ...op
       })) as T
     },
-    [api, wsHost, wsRoot, t]
+    [api, wsHost, wsRoot, t, linked, sessionId, repoCtl.id]
   )
 
   const [view, setView] = useState<View>('files')
@@ -159,7 +177,7 @@ export function GitTab(props: SidebarBodyProps) {
    * 只套用一次 —— 之后用户点「回到当前分支」或换别的分支，以用户操作为准。
    * 分支已不存在时静默忽略（设置保留，分支恢复后仍会生效）。
    */
-  const [defaultRef, setDefaultRefState] = useState<string | null>(() => getDefaultRef(sessionId))
+  const defaultRef = repoCtl.defaultRef
   const appliedDefault = useRef(false)
   useEffect(() => {
     if (appliedDefault.current || defaultRef === null || status === null || !status.isRepo) return
@@ -176,8 +194,7 @@ export function GitTab(props: SidebarBodyProps) {
     )
   }, [call, defaultRef, status])
   const changeDefault = (ref: string | null): void => {
-    setDefaultRef(sessionId, ref)
-    setDefaultRefState(ref)
+    repoCtl.setDefaultRef(ref)
   }
 
   /** 执行一个改动类操作，完成后刷新状态。 */
@@ -343,7 +360,7 @@ export function GitTab(props: SidebarBodyProps) {
   const openAiChangeRef = useRef<((f: AiChangedFile) => Promise<void>) | null>(null)
   const aiData = aiChanges.data
   useEffect(() => {
-    if (aiOpen === undefined || aiOpenTab === undefined || status === null || aiData === null) return
+    if (!aiEnabled || aiOpen === undefined || aiOpenTab === undefined || status === null || aiData === null) return
     if (handledAiOpens.get(aiOpenTab) === aiOpenKey) return
     if (viewing !== null) {
       setViewing(null)
@@ -353,7 +370,7 @@ export function GitTab(props: SidebarBodyProps) {
     setView('ai')
     const file = aiData.files.find((f) => f.path === aiOpen)
     if (file !== undefined) void openAiChangeRef.current?.(file)
-  }, [aiOpen, aiOpenKey, aiOpenTab, status, aiData, viewing])
+  }, [aiEnabled, aiOpen, aiOpenKey, aiOpenTab, status, aiData, viewing])
 
   if (workspace === undefined) return <div className="dshws-side-note">{t('side.noWorkspace')}</div>
   if (support === 'outdated') return <div className="dshws-side-note" data-tone="error">{t('side.localNeedsRestart')}</div>
@@ -628,12 +645,19 @@ export function GitTab(props: SidebarBodyProps) {
   const list = (
     <div className="dshws-side">
       <div className="dshws-toolbar dshws-git-toolbar">
+        {repoCtl.picker}
         {repo === null ? (
           <>
-            <IconBranch />
-            <span className="dshws-toolbar-title" title={displayPath(workspace.remotePath)}>
-              {workspace.title}
-            </span>
+            {repoCtl.picker === undefined ? (
+              <>
+                <IconBranch />
+                <span className="dshws-toolbar-title" title={displayPath(workspace.remotePath)}>
+                  {workspace.title}
+                </span>
+              </>
+            ) : (
+              <span className="dshws-toolbar-title" />
+            )}
           </>
         ) : (
           <BranchPicker
@@ -702,7 +726,7 @@ export function GitTab(props: SidebarBodyProps) {
       {status !== null && viewing === null ? (
         // 不是 git 仓库时只有「AI 改动」一页（文件直接打开，不做 diff）。
         <div ref={tabStripRef} className="dshws-git-tabs dshws-tabstrip" role="tablist">
-          {(repo !== null ? (['files', 'changes', 'history', 'ai'] as const) : (['ai'] as const)).map((v) => (
+          {(repo !== null ? (['files', 'changes', 'history', 'ai'] as const) : (['ai'] as const)).filter((v) => aiEnabled || v !== 'ai').map((v) => (
             <button key={v} type="button" role="tab" data-active={repo === null || view === v} onClick={() => setView(v)}>
               {t(`git.view.${v}`)}
               {v === 'changes' && repo !== null && repo.files.length > 0 ? <span className="dshws-count">{repo.files.length}</span> : null}
@@ -716,6 +740,9 @@ export function GitTab(props: SidebarBodyProps) {
       {error !== null ? <div className="dshws-tree-note" data-tone="error">{error}</div> : null}
       {status === null ? (
         <div className="dshws-tree-note">{t('files.loading')}</div>
+      ) : viewing === null && !aiEnabled && !status.isRepo ? (
+        // 关联仓库已不可用（目录被删 / 不再是仓库）：只提示原因，可在仓库下拉里切走或移除。
+        <div className="dshws-side-note">{status.reason}</div>
       ) : viewing === null && (view === 'ai' || !status.isRepo) ? (
         <>
           {!status.isRepo ? <div className="dshws-side-note">{status.reason}</div> : null}

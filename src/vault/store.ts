@@ -16,8 +16,11 @@ import type {
   HostProxy,
   HostProxyView,
   HostRecord,
-  HostView
+  HostView,
+  SecretRecord,
+  SecretView
 } from '../types.js'
+import { SECRET_MASK_MIN_LENGTH } from '../types.js'
 import { pluginRoot, vaultFile } from '../paths.js'
 import {
   checkVerifier,
@@ -62,6 +65,9 @@ interface StoredGroup {
   updatedAt: string
 }
 
+/** 落盘的私有环境变量：值加密；maskable 在保存时算好（上锁时也要能在界面提示「值太短不打码」）。 */
+type StoredSecret = Omit<SecretRecord, 'value'> & { value: Sealed; maskable: boolean }
+
 interface VaultFileShape {
   version: 1
   /** base64 salt；未初始化主密码时为空串。 */
@@ -70,6 +76,8 @@ interface VaultFileShape {
   verifier?: Sealed
   hosts: Record<string, StoredHost>
   groups: Record<string, StoredGroup>
+  /** 私有环境变量（按 id）。旧文件没有这个键，读入时补空表。 */
+  secrets: Record<string, StoredSecret>
 }
 
 // ------------------------------------------------------------------ 错误
@@ -101,7 +109,19 @@ export type HostPatch = Partial<Omit<HostRecord, 'id' | 'createdAt' | 'updatedAt
   proxy?: HostProxy | null
 }
 
-const emptyShape = (): VaultFileShape => ({ version: 1, salt: '', hosts: {}, groups: {} })
+/** 保存私有环境变量的输入。id 缺省 = 新建；value 缺省 = 沿用已保存的值（编辑名称 / 备注 / 生效范围时不必重填）。 */
+export interface SecretInput {
+  id?: string
+  name: string
+  value?: string
+  note?: string
+  scopes: string[]
+}
+
+/** 环境变量名的合法形式（POSIX）。名字会被拼进 export / $env: 语句，必须白名单校验。 */
+export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+const emptyShape = (): VaultFileShape => ({ version: 1, salt: '', hosts: {}, groups: {}, secrets: {} })
 
 /**
  * 主机保险箱。
@@ -145,7 +165,8 @@ export class Vault {
         salt: typeof parsed.salt === 'string' ? parsed.salt : '',
         ...(parsed.verifier !== undefined ? { verifier: parsed.verifier } : {}),
         hosts: parsed.hosts ?? {},
-        groups: parsed.groups ?? {}
+        groups: parsed.groups ?? {},
+        secrets: parsed.secrets ?? {}
       }
     } catch (cause) {
       // 保险箱损坏必须显式报错：静默重置等于把用户的主机全删了。
@@ -243,6 +264,7 @@ export class Vault {
 
     const plainHosts = Object.values(this.data.hosts).map((h) => decryptHost(h, oldKey))
     const plainGroups = Object.values(this.data.groups).map((g) => decryptGroup(g, oldKey))
+    const plainSecrets = Object.values(this.data.secrets).map((s) => decryptSecret(s, oldKey))
 
     const salt = newSalt()
     const newKey = deriveKey(newPassword, salt)
@@ -250,8 +272,11 @@ export class Vault {
     for (const host of plainHosts) hosts[host.id] = encryptHost(host, newKey)
     const groups: Record<string, StoredGroup> = {}
     for (const group of plainGroups) groups[group.path] = encryptGroup(group, newKey)
+    // 私有环境变量同样用旧密钥解出、新密钥封回：漏掉这一步，改完主密码这些值就永远解不开了。
+    const secrets: Record<string, StoredSecret> = {}
+    for (const secret of plainSecrets) secrets[secret.id] = encryptSecret(secret, newKey)
 
-    this.data = { ...this.data, salt: salt.toString('base64'), verifier: makeVerifier(newKey), hosts, groups }
+    this.data = { ...this.data, salt: salt.toString('base64'), verifier: makeVerifier(newKey), hosts, groups, secrets }
     this.key = newKey
     this.persist()
     return true
@@ -478,27 +503,116 @@ export class Vault {
     this.persist()
   }
 
+  // ---------------------------------------------------------------- 私有环境变量
+
+  /** 是否配置了私有环境变量（不需要解锁；本地会话据此决定是否接管 shell 工具）。 */
+  hasSecrets(): boolean {
+    this.load()
+    return Object.keys(this.data.secrets).length > 0
+  }
+
+  /** 传给浏览器 / 提示词的视图：名称、备注、生效范围，永不含值。不需要解锁。 */
+  listSecretViews(): SecretView[] {
+    this.load()
+    return Object.values(this.data.secrets)
+      .map(viewSecret)
+      .sort((a, b) => a.name.localeCompare(b.name) || a.createdAt.localeCompare(b.createdAt))
+  }
+
+  /** 含值的全部私有环境变量（注入与打码用）。需要解锁；一条都没有时不要求解锁。 */
+  listSecretsPlain(): SecretRecord[] {
+    this.load()
+    const stored = Object.values(this.data.secrets)
+    if (stored.length === 0) return []
+    const key = this.requireKey()
+    return stored.map((s) => decryptSecret(s, key))
+  }
+
+  /** 取单条的值（界面「查看」用）。需要解锁。 */
+  getSecretValue(id: string): string {
+    this.load()
+    const stored = this.data.secrets[id]
+    if (stored === undefined) throw new Error(`私有环境变量不存在：${id}`)
+    return open(this.requireKey(), stored.value)
+  }
+
+  /**
+   * 新建或更新私有环境变量。
+   *
+   * - 新建、或更新时给了 value：需要解锁（要加密）。
+   * - 更新且 value 缺省：原密文不动，无需解锁（改备注 / 生效范围不该要求输主密码）。
+   * @param sameScope 判断两个生效范围是否指向同一个工作区（由调用方给出，路径比较规则与绑定表一致）。
+   */
+  saveSecret(input: SecretInput, sameScope: (a: string, b: string) => boolean = (a, b) => a === b): SecretView {
+    this.load()
+    const name = input.name.trim()
+    if (!SECRET_NAME.test(name)) throw new Error('变量名只能包含字母、数字和下划线，且不能以数字开头。')
+    const existing = input.id !== undefined ? this.data.secrets[input.id] : undefined
+    if (input.id !== undefined && existing === undefined) throw new Error(`私有环境变量不存在：${input.id}`)
+    if (input.value !== undefined && input.value.includes('\0')) throw new Error('变量值不能包含 NUL 字符。')
+    if (existing === undefined && (input.value === undefined || input.value === '')) throw new Error('请填写变量值。')
+
+    // 同名只允许：一条全局 + 若干条互不重叠的工作区条目。否则同一个工作区里哪条生效说不清。
+    for (const other of Object.values(this.data.secrets)) {
+      if (other.id === existing?.id || other.name !== name) continue
+      if (other.scopes.length === 0 && input.scopes.length === 0) throw new Error(`已存在同名的全局变量：${name}`)
+      const clash = input.scopes.find((scope) => other.scopes.some((s) => sameScope(s, scope)))
+      if (clash !== undefined) throw new Error(`工作区 ${clash} 已有同名变量：${name}`)
+    }
+
+    const now = new Date().toISOString()
+    const note = input.note?.trim()
+    const hasValue = input.value !== undefined && input.value !== ''
+    const record: StoredSecret = {
+      id: existing?.id ?? randomUUID(),
+      name,
+      ...(note !== undefined && note !== '' ? { note } : {}),
+      scopes: input.scopes,
+      value: hasValue ? sealWith(this.requireKey(), input.value as string) : (existing as StoredSecret).value,
+      maskable: hasValue ? (input.value as string).length >= SECRET_MASK_MIN_LENGTH : (existing as StoredSecret).maskable,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    }
+    this.data.secrets[record.id] = record
+    this.persist()
+    return viewSecret(record)
+  }
+
+  /** 删除私有环境变量。不需要解锁（与删除主机一致）。 */
+  deleteSecret(id: string): void {
+    this.load()
+    if (this.data.secrets[id] === undefined) return
+    delete this.data.secrets[id]
+    this.persist()
+  }
+
   // ---------------------------------------------------------------- 备份
 
   /**
    * 明文导出。忘记主密码 = 主机库报废，所以必须提供备份出口。
    * 需要解锁；导出内容包含全部凭据，调用方负责提醒用户妥善保存。
    */
-  exportPlain(): { hosts: HostRecord[]; groups: GroupRecord[] } {
+  exportPlain(): { hosts: HostRecord[]; groups: GroupRecord[]; secrets: SecretRecord[] } {
     this.load()
     const key = this.requireKey()
     return {
       hosts: Object.values(this.data.hosts).map((h) => decryptHost(h, key)),
-      groups: Object.values(this.data.groups).map((g) => decryptGroup(g, key))
+      groups: Object.values(this.data.groups).map((g) => decryptGroup(g, key)),
+      secrets: Object.values(this.data.secrets).map((s) => decryptSecret(s, key))
     }
   }
 
   /** 从明文备份导入。同 id / 同路径覆盖。需要解锁。 */
-  importPlain(payload: { hosts?: HostRecord[]; groups?: GroupRecord[] }): { hosts: number; groups: number } {
+  importPlain(payload: { hosts?: HostRecord[]; groups?: GroupRecord[]; secrets?: SecretRecord[] }): {
+    hosts: number
+    groups: number
+    secrets: number
+  } {
     this.load()
     const key = this.requireKey()
     let hosts = 0
     let groups = 0
+    let secrets = 0
     for (const host of payload.hosts ?? []) {
       this.data.hosts[host.id] = encryptHost(host, key)
       hosts += 1
@@ -507,8 +621,27 @@ export class Vault {
       this.data.groups[normalizeGroupPath(group.path)] = encryptGroup(group, key)
       groups += 1
     }
+    for (const secret of payload.secrets ?? []) {
+      // 备份文件可能被手改过：外形不对的条目跳过，不能让非法变量名进库（名字会被拼进 shell 语句）。
+      if (typeof secret?.id !== 'string' || typeof secret.name !== 'string' || typeof secret.value !== 'string') continue
+      if (!SECRET_NAME.test(secret.name) || secret.value === '' || secret.value.includes('\0')) continue
+      const now = new Date().toISOString()
+      this.data.secrets[secret.id] = encryptSecret(
+        {
+          id: secret.id,
+          name: secret.name,
+          value: secret.value,
+          ...(typeof secret.note === 'string' && secret.note !== '' ? { note: secret.note } : {}),
+          scopes: Array.isArray(secret.scopes) ? secret.scopes.filter((s): s is string => typeof s === 'string' && s !== '') : [],
+          createdAt: typeof secret.createdAt === 'string' ? secret.createdAt : now,
+          updatedAt: typeof secret.updatedAt === 'string' ? secret.updatedAt : now
+        },
+        key
+      )
+      secrets += 1
+    }
     this.persist()
-    return { hosts, groups }
+    return { hosts, groups, secrets }
   }
 }
 
@@ -744,6 +877,21 @@ function stripGroup(stored: StoredGroup): GroupRecord {
 function viewGroup(stored: StoredGroup): GroupView {
   const { auth, proxy, ...rest } = stored.defaults
   return { ...stored, defaults: { ...rest, auth: viewAuth(auth), proxy: viewProxy(proxy) } }
+}
+
+function encryptSecret(record: SecretRecord, key: Buffer | null): StoredSecret {
+  const { value, ...rest } = record
+  return { ...rest, value: sealWith(key, value), maskable: value.length >= SECRET_MASK_MIN_LENGTH }
+}
+
+function decryptSecret(stored: StoredSecret, key: Buffer): SecretRecord {
+  const { value, maskable: _maskable, ...rest } = stored
+  return { ...rest, value: open(key, value) }
+}
+
+function viewSecret(stored: StoredSecret): SecretView {
+  const { value: _value, ...rest } = stored
+  return { ...rest, maskable: stored.maskable === true }
 }
 
 /** 确保插件数据目录存在。 */

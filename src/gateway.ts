@@ -41,6 +41,8 @@ import { foldAiChanges } from './agent/ai-changes.js'
 import { subagentLive, workflowRuns } from './tasks/service.js'
 import { createTeamTask, updateTeamTask } from './host-internal/teams.js'
 import { MemoryNotFoundError } from './memory/store.js'
+import { sameScope } from './secrets/private-env.js'
+import { pathKey } from './workspace/bindings.js'
 
 /** 远程（RemoteFs）与本地（LocalFs）共同的文件操作面。 */
 type FileOps = Pick<
@@ -1353,9 +1355,55 @@ export class WorkspaceGateway extends RemoteService {
   importVault(input: In<'importVault'>): Out<'importVault'> {
     return this.guard(() => {
       const result = this.rt.vault.importPlain(input)
-      this.rt.log.info('', 'vault', `已导入 ${result.hosts} 台主机、${result.groups} 个分组。`)
+      this.rt.log.info('', 'vault', `已导入 ${result.hosts} 台主机、${result.groups} 个分组、${result.secrets} 个私有环境变量。`)
       return result
     })
+  }
+
+  // ---------------------------------------------------------------- 私有环境变量（日志只记名称，绝不记值）
+
+  listSecrets(_: In<'listSecrets'>): Out<'listSecrets'> {
+    return this.guard(() => {
+      const { vault, bindings, memory } = this.rt
+      const hosts = new Map(vault.listHosts().map((h) => [h.id, h.label]))
+      const remote = bindings.list()
+      const workspaces = remote.map((b) => ({
+        path: b.localPath,
+        title: b.title,
+        detail: `${hosts.get(b.hostId) ?? b.hostId}:${b.remotePath}`,
+        remote: true
+      }))
+      // 宿主工作区登记表里也有远程工作区的占位目录：按路径去重，只补本地的。
+      const seen = new Set(remote.map((b) => pathKey(b.localPath)))
+      for (const ws of memory.refs.workspaceRegistry?.list() ?? []) {
+        const key = pathKey(ws.path)
+        if (seen.has(key)) continue
+        seen.add(key)
+        workspaces.push({ path: ws.path, title: ws.title ?? baseName(ws.path), detail: ws.path, remote: false })
+      }
+      return { secrets: vault.listSecretViews(), workspaces }
+    })
+  }
+
+  saveSecret(input: In<'saveSecret'>): Out<'saveSecret'> {
+    return this.guard(() => {
+      const view = this.rt.vault.saveSecret(input, sameScope)
+      this.rt.log.info('', 'config', `已保存私有环境变量 ${view.name}（${view.scopes.length === 0 ? '全部工作区' : `${view.scopes.length} 个工作区`}）。`)
+      return view
+    })
+  }
+
+  deleteSecret(input: In<'deleteSecret'>): Out<'deleteSecret'> {
+    return this.guard(() => {
+      const name = this.rt.vault.listSecretViews().find((s) => s.id === input.id)?.name
+      this.rt.vault.deleteSecret(input.id)
+      if (name !== undefined) this.rt.log.info('', 'config', `已删除私有环境变量 ${name}。`)
+      return { ok: true as const }
+    })
+  }
+
+  revealSecret(input: In<'revealSecret'>): Out<'revealSecret'> {
+    return this.guard(() => ({ value: this.rt.vault.getSecretValue(input.id) }))
   }
 }
 

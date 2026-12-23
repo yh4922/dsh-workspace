@@ -18,6 +18,7 @@ import { DialogProvider, useDialogs } from './dialogs.js'
 import { takeRequestedSection } from './update-flag.js'
 import { FilesPane } from './FilesPane.js'
 import { SettingsPane } from './SettingsPane.js'
+import { SecretsPane } from './SecretsPane.js'
 import { SidebarPane } from './SidebarPane.js'
 import { MemoryPane } from '../memory/MemoryPane.js'
 import { LanPane } from '../lan/LanPane.js'
@@ -30,7 +31,7 @@ const CLIENT_SCROLLBACK_LINES = 5000
 const INITIAL_COLS = 120
 const INITIAL_ROWS = 32
 
-type Section = 'hosts' | 'files' | 'terminals' | 'logs' | 'memory' | 'sidebar' | 'lan' | 'settings'
+type Section = 'hosts' | 'files' | 'terminals' | 'logs' | 'memory' | 'secrets' | 'sidebar' | 'lan' | 'settings'
 
 export interface WorkspacePageProps {
   t: Translate
@@ -196,7 +197,7 @@ function WorkspacePageInner(props: WorkspacePageProps) {
     try {
       const payload = JSON.parse(await file.text()) as { hosts?: unknown[]; groups?: unknown[] }
       const result = await model.call('importVault', payload as never)
-      notify(t('vault.imported', { hosts: result.hosts, groups: result.groups }))
+      notify(t('vault.imported', { hosts: result.hosts, groups: result.groups, secrets: result.secrets }))
     } catch (error) {
       report(error)
     }
@@ -267,7 +268,7 @@ function WorkspacePageInner(props: WorkspacePageProps) {
       ) : null}
 
       <div className="dshws-sections" role="tablist">
-        {(['hosts', 'files', 'terminals', 'logs', 'memory', 'sidebar', 'lan', 'settings'] as const).map((key) => (
+        {(['hosts', 'files', 'terminals', 'logs', 'memory', 'secrets', 'sidebar', 'lan', 'settings'] as const).map((key) => (
           <button
             key={key}
             type="button"
@@ -393,6 +394,17 @@ function WorkspacePageInner(props: WorkspacePageProps) {
         {section === 'memory' ? (
           <div className="dshws-scroll">
             <MemoryPane t={t} call={model.call} notify={notify} onError={report} />
+          </div>
+        ) : null}
+
+        {section === 'secrets' ? (
+          <div className="dshws-scroll">
+            <SecretsPane
+              t={t}
+              call={model.call}
+              vault={{ initialized: state?.initialized === true, unlocked: state?.unlocked === true }}
+              onError={report}
+            />
           </div>
         ) : null}
 

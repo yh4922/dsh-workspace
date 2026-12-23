@@ -115,7 +115,8 @@ const INPUTS: Record<MethodName, z.ZodType> = {
   exportVault: empty,
   importVault: z.object({
     hosts: z.array(z.record(z.string(), z.unknown())).max(10000).optional(),
-    groups: z.array(z.record(z.string(), z.unknown())).max(10000).optional()
+    groups: z.array(z.record(z.string(), z.unknown())).max(10000).optional(),
+    secrets: z.array(z.record(z.string(), z.unknown())).max(10000).optional()
   }),
   openTerminal: z.object({
     hostId: id,
@@ -194,7 +195,20 @@ const INPUTS: Record<MethodName, z.ZodType> = {
     .strict(),
   memory: memorySchema(),
   lan: lanSchema(),
-  gitRepos: gitReposSchema()
+  gitRepos: gitReposSchema(),
+  listSecrets: empty,
+  saveSecret: z
+    .object({
+      id: id.optional(),
+      name: z.string().trim().min(1, '变量名不能为空').max(200),
+      // Windows 命令行总长上限约 32K，本地注入走命令前缀，单个值不宜过长。
+      value: z.string().max(8192).optional(),
+      note: z.string().max(200).optional(),
+      scopes: z.array(z.string().min(1).max(4096)).max(200)
+    })
+    .strict(),
+  deleteSecret: z.object({ id }).strict(),
+  revealSecret: z.object({ id }).strict()
 }
 
 /** Git 面板仓库列表 / 关联 / 偏好。路径是否可关联由网关在宿主上校验（必须是 git 仓库、与会话同一主机）。 */

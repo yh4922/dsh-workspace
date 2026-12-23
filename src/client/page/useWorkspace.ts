@@ -27,7 +27,9 @@ const READ_ONLY = new Set<MethodName>([
   'updateStatus',
   'updateCheck',
   // 远程访问页 5 秒轮询一次；它的写入也不影响主机 / 终端状态，不必连带刷新整页。
-  'lan'
+  'lan',
+  'listSecrets',
+  'revealSecret'
 ])
 
 export interface HostKeyAlert {

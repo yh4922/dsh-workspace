@@ -649,6 +649,13 @@ export const CSS = `
 .dshws-set-link:hover { text-decoration: underline; }
 .dshws-set-note[data-tone="ok"] { color: var(--dsw-alias-state-success-primary); }
 .dshws-set-actions { gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+/* 私有环境变量 */
+.dshws-secrets-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.dshws-secrets-empty { padding: 14px 0; font-size: 13px; color: var(--dsw-alias-label-tertiary); }
+.dshws-secrets-value { margin-top: 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow-y: auto; }
+.dshws-secrets-scopes { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; max-height: 200px; overflow-y: auto; }
+.dshws-secrets-detail { color: var(--dsw-alias-label-tertiary); font-size: 12px; overflow-wrap: anywhere; }
+.dshws-textarea[data-secret="true"] { -webkit-text-security: disc; }
 .dshws-link-button { padding: 0; border: 0; background: none; font: inherit; font-size: 12px; color: var(--dsw-alias-state-business-primary); cursor: pointer; }
 .dshws-link-button:hover { text-decoration: underline; }
 .dshws-update-notes, .dshws-update-error { margin: 0 0 12px; padding: 10px 12px; max-height: 240px; overflow: auto; border-radius: 8px; white-space: pre-wrap; word-break: break-word;

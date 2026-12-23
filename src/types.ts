@@ -203,3 +203,37 @@ export interface GroupView {
   createdAt: string
   updatedAt: string
 }
+
+/**
+ * 私有环境变量（密钥类私有值）。只存在本机保险箱里，执行命令时注入进程环境，不写系统环境变量、不落盘到远程主机。
+ * 与主机级 environmentVariables 是两套东西：那一套是明文、只进终端；这一套加密存储、跨本地与远程工作区、对模型输出打码。
+ */
+export interface SecretRecord {
+  id: string
+  /** 变量名（POSIX 形式）。名字不是秘密，明文保存 —— 保险箱上锁时也要能告诉模型有哪些变量。 */
+  name: string
+  value: string
+  note?: string
+  /**
+   * 生效的工作区（本机路径：本地工作区目录 / 远程工作区的占位目录）。空数组 = 全部工作区（全局）。
+   * 同名时指定了工作区的条目覆盖全局条目。
+   */
+  scopes: string[]
+  createdAt: string
+  updatedAt: string
+}
+
+/** 传给浏览器的私有环境变量视图 —— 不含值。 */
+export interface SecretView {
+  id: string
+  name: string
+  note?: string
+  scopes: string[]
+  /** 值长度达到打码下限（见 SECRET_MASK_MIN_LENGTH）；false 时输出里不会打码，界面要提醒。 */
+  maskable: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+/** 值短于这个长度不参与输出打码：短值（如 dev、1234）按字面替换会大面积误伤正常输出。 */
+export const SECRET_MASK_MIN_LENGTH = 6

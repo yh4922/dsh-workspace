@@ -15,6 +15,7 @@ import type { AgentBackend, RemoteStat, RunResult } from './backend.js'
 import { sq, versionOf } from './backend.js'
 import type { PreimageStore } from './preimages.js'
 import { relativeToRoot, toRemotePath, type RemoteBinding } from '../workspace/bindings.js'
+import { NOT_INJECTED_HINT, type PrivateEnv } from '../secrets/private-env.js'
 
 // ------------------------------------------------------------------ 环境
 
@@ -39,6 +40,8 @@ export interface RemoteToolEnv {
   /** 当前会话的沙箱模式；无沙箱服务时 undefined（视为不限制）。 */
   sandboxMode(exec: ToolExec): Promise<string | undefined>
   caps: ReadCaps
+  /** 该工作区生效的私有环境变量（每次执行现取：保存 / 解锁后下一条命令即生效）。不传 = 不注入。 */
+  privateEnv?: () => PrivateEnv
 }
 
 export interface ReadCaps {
@@ -583,9 +586,17 @@ export async function remoteBash(env: RemoteToolEnv, args: BashArgs, exec: ToolE
   }
   const timeoutMs = Math.min(args.timeoutMs ?? BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS)
   const cwd = args.workdir === undefined ? env.binding.remotePath : resolvePath(env, args.workdir)
-  const run = await env.backend.run(args.command, { cwd, timeoutMs, maxBytes: BASH_MAX_OUTPUT_BYTES, signal: exec.signal })
+  const privateEnv = env.privateEnv?.()
+  const run = await env.backend.run(args.command, {
+    cwd,
+    timeoutMs,
+    maxBytes: BASH_MAX_OUTPUT_BYTES,
+    signal: exec.signal,
+    ...(privateEnv !== undefined && Object.keys(privateEnv.env).length > 0 ? { env: privateEnv.env } : {})
+  })
   if (run.aborted) throw new Error('aborted')
-  const missing = workdirMissingHint(run, cwd)
+  // 结尾附加的说明：工作目录不存在的排查提示；有私有变量但没注入（保险箱上锁）时再补一句，免得模型对着空变量瞎猜。
+  const notes = [workdirMissingHint(run, cwd), privateEnv?.locked === true ? NOT_INJECTED_HINT : undefined].filter((n): n is string => n !== undefined)
   return {
     kind: 'foreground',
     cwd,
@@ -595,7 +606,7 @@ export async function remoteBash(env: RemoteToolEnv, args: BashArgs, exec: ToolE
     aborted: false,
     timeoutMs,
     stdout: { text: run.stdout, truncated: run.stdoutTruncated },
-    stderr: { text: missing === undefined ? run.stderr : `${run.stderr.replace(/\n?$/, '\n')}${missing}\n`, truncated: run.stderrTruncated }
+    stderr: { text: notes.length === 0 ? run.stderr : `${run.stderr.replace(/\n?$/, '\n')}${notes.join('\n')}\n`, truncated: run.stderrTruncated }
   }
 }
 

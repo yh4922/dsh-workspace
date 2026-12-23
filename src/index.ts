@@ -38,6 +38,8 @@ import { LanStore } from './lan/store.js'
 import { createWhoamiHandler } from './lan/local-route.js'
 import { LAN_WHOAMI_PATH } from './wire/lan.js'
 import { InstructionsMirror, mountInstructionsMirror } from './workspace/instructions-mirror.js'
+import { privateEnvPromptText, resolvePrivateEnv } from './secrets/private-env.js'
+import { LocalEnvCarrier, type ShellEnvLike } from './secrets/local-env.js'
 
 export const name = 'dsh-workspace'
 
@@ -312,6 +314,17 @@ export function apply(ctx: Context, config: PluginConfig): void {
   const keepLocalFiles = (hostId: string): boolean => runtime.vault.getHost(hostId)?.allowLocalFiles === true
   /** 当前实际保留着本机 shell 的 Agent：提示词据此说明（随主机配置变化即时增删）。 */
   const localShellAgents = new WeakSet<object>()
+  /** 本地会话注入私有环境变量用的载体：宿主 shellEnv 就绪后才注入。 */
+  const localEnv = new LocalEnvCarrier()
+  inject(['shellEnv'], (sub) => {
+    sub.effect(
+      () =>
+        localEnv.mount((sub as unknown as { shellEnv: ShellEnvLike }).shellEnv, runtime.vault, (error) =>
+          log.error('', 'agent', '私有环境变量：登记到宿主 shellEnv 失败，本地会话不会注入', error)
+        ),
+      'dsh-workspace: private env'
+    )
+  })
   ctx.effect(
     () =>
       mountAgentTools(ctx, {
@@ -327,11 +340,13 @@ export function apply(ctx: Context, config: PluginConfig): void {
         keepLocalFiles,
         // 保存主机后已打开的远程会话即时同步（打开 / 关闭都不用重建会话）。
         subscribeHosts: (listener) => runtime.vault.subscribe(listener),
-        localShellAgents
+        localShellAgents,
+        localEnv
       }),
     'dsh-workspace: agent tools'
   )
   inject(['systemPrompt'], (sub) => mountRemotePrompt(sub, runtime, localShellAgents))
+  inject(['systemPrompt'], (sub) => mountPrivateEnvPrompt(sub, runtime, localEnv))
   // issue #16：宿主指令加载器只读本机文件，远程会话的项目 AGENTS.md 先镜像进占位目录再交给它读。
   ctx.effect(() => {
     const mirror = new InstructionsMirror({ source: runtime.files, log: (hostId, message) => runtime.log.warn(hostId, 'instructions', message) })
@@ -434,6 +449,26 @@ function mountRemotePrompt(ctx: Context, runtime: WorkspaceRuntime, localShellAg
     }
   })
   if (typeof disposer === 'function') ctx.effect(() => disposer as () => void, 'dsh-workspace: remote prompt')
+}
+
+/** 系统提示词：告诉模型当前工作区有哪些私有环境变量（只有名称与备注）。没有生效变量时返回空串。 */
+function mountPrivateEnvPrompt(ctx: Context, runtime: WorkspaceRuntime, localEnv: LocalEnvCarrier): void {
+  const prompt = (ctx as unknown as {
+    systemPrompt: { section(section: { name: string; order: number; text: (input: { scope?: unknown }) => string }): unknown }
+  }).systemPrompt
+  const disposer = prompt.section({
+    name: 'dsh-workspace:private-env',
+    order: 1001,
+    text: ({ scope }) => {
+      const cwd = (scope as { session?: { header?: { cwd?: string } } } | undefined)?.session?.header?.cwd
+      if (cwd === undefined) return ''
+      const binding = runtime.bindings.resolve(cwd)
+      // 本地会话注入不了（宿主没有 shellEnv）时不声明，免得模型引用不存在的变量。
+      if (binding === undefined && !localEnv.ready) return ''
+      return privateEnvPromptText(resolvePrivateEnv(runtime.vault, binding?.localPath ?? cwd), binding !== undefined)
+    }
+  })
+  if (typeof disposer === 'function') ctx.effect(() => disposer as () => void, 'dsh-workspace: private env prompt')
 }
 
 /** 注册终端 WebSocket 升级路由，并在前面挡一道与 /api 网关一致的信任围栏。 */

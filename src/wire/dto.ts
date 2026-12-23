@@ -10,7 +10,9 @@ import type {
   GroupView,
   HostRecord,
   HostView,
-  KnownHostKey
+  KnownHostKey,
+  SecretRecord,
+  SecretView
 } from '../types.js'
 // 仅类型导入：编译后被擦除，浏览器 bundle 不会因此引入 node: 模块。
 import type { RecentTerminal, TerminalView } from '../terminal/registry.js'
@@ -147,8 +149,8 @@ export interface MethodIO {
   logs: [{ hostId?: string; limit?: number }, ConnectionLogEntry[]]
   clearLogs: [{ hostId?: string }, { ok: true }]
   forgetHostKey: [{ id: string }, { ok: true }]
-  exportVault: [Record<string, never>, { hosts: HostRecord[]; groups: GroupRecord[] }]
-  importVault: [{ hosts?: HostRecord[]; groups?: GroupRecord[] }, { hosts: number; groups: number }]
+  exportVault: [Record<string, never>, { hosts: HostRecord[]; groups: GroupRecord[]; secrets: SecretRecord[] }]
+  importVault: [{ hosts?: HostRecord[]; groups?: GroupRecord[]; secrets?: SecretRecord[] }, { hosts: number; groups: number; secrets: number }]
   openTerminal: [OpenTerminalInput, TerminalView]
   closeTerminal: [{ id: string }, { ok: true }]
   renameTerminal: [{ id: string; title: string }, TerminalView]
@@ -251,6 +253,35 @@ export interface MethodIO {
   lan: [LanInput, LanOutput]
   /** Git 面板的仓库列表（工作区仓库 + 本会话关联的外部仓库）与面板偏好：单方法按 op 分派。 */
   gitRepos: [GitReposInput, GitReposOutput]
+  /** 私有环境变量列表（不含值，上锁时也能列）与可选的生效工作区。 */
+  listSecrets: [Record<string, never>, SecretsOutput]
+  /** 新建 / 更新私有环境变量。更新时 value 缺省 = 沿用已保存的值。 */
+  saveSecret: [SaveSecretInput, SecretView]
+  deleteSecret: [{ id: string }, { ok: true }]
+  /** 取单条的值（界面点「查看」时才调用）。需要解锁。 */
+  revealSecret: [{ id: string }, { value: string }]
+}
+
+export interface SaveSecretInput {
+  id?: string
+  name: string
+  value?: string
+  note?: string
+  /** 生效工作区的本机路径；空数组 = 全部工作区。 */
+  scopes: string[]
+}
+
+/** 可作为生效范围的工作区。path 是本机路径（远程工作区为占位目录），detail 供界面展示。 */
+export interface SecretWorkspaceView {
+  path: string
+  title: string
+  detail: string
+  remote: boolean
+}
+
+export interface SecretsOutput {
+  secrets: SecretView[]
+  workspaces: SecretWorkspaceView[]
 }
 
 export interface LocalListOutput {

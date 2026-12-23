@@ -6,6 +6,8 @@
 import type { WorkspaceRuntime } from '../runtime.js'
 import type { OpenShellOptions, ShellChannel, ShellOpener } from './registry.js'
 import { execFromEither } from '../ssh/path-view.js'
+import { resolvePrivateEnv } from '../secrets/private-env.js'
+import { execRootOf, isRemoteInside } from '../workspace/bindings.js'
 
 /** 环境变量名的合法形式（POSIX）。不合法的名字会被跳过并记日志，而不是拼进命令。 */
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -46,6 +48,23 @@ export function buildStartupLine(input: {
     parts.push(input.startupCommand.trim())
   }
   return parts.length === 0 ? undefined : ` ${parts.join('; ')}\n`
+}
+
+/**
+ * 终端所在的远程工作区（返回它的占位目录，用来匹配私有环境变量的生效范围）。
+ * 终端按主机打开、不带工作区信息，只能凭起始目录反查：落在该主机某个远程工作区之内就算它的，取最具体的一个；
+ * 没有起始目录或不在任何工作区内时返回 undefined —— 只有全局变量生效。
+ */
+function workspaceOfTerminal(rt: WorkspaceRuntime, hostId: string, sftpCwd: string | undefined, execCwd: string | undefined): string | undefined {
+  if (sftpCwd === undefined && execCwd === undefined) return undefined
+  let best: { localPath: string; depth: number } | undefined
+  for (const binding of rt.bindings?.list() ?? []) {
+    if (binding.hostId !== hostId) continue
+    const inside =
+      (sftpCwd !== undefined && isRemoteInside(sftpCwd, binding.remotePath)) || (execCwd !== undefined && isRemoteInside(execCwd, execRootOf(binding)))
+    if (inside && (best === undefined || binding.remotePath.length > best.depth)) best = { localPath: binding.localPath, depth: binding.remotePath.length }
+  }
+  return best?.localPath
 }
 
 interface Ssh2ShellClient {
@@ -93,8 +112,12 @@ export function createSshShellOpener(rt: WorkspaceRuntime): ShellOpener {
         .catch(() => '')
       cwd = execFromEither(prefix, raw)
     }
+    // 私有环境变量排在主机级环境变量之后：同名时私有变量生效（工作区 > 全局 > 主机级）。
+    // 保险箱上锁时取不到值，终端照常打开，只是没有这些变量。
+    const privateEnv = resolvePrivateEnv(rt.vault, workspaceOfTerminal(rt, hostId, options.cwd, cwd)).env
+    const env = { ...target.environmentVariables, ...privateEnv }
     const line = buildStartupLine({
-      ...(target.environmentVariables !== undefined ? { env: target.environmentVariables } : {}),
+      ...(Object.keys(env).length > 0 ? { env } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
       ...(target.startupCommand !== undefined ? { startupCommand: target.startupCommand } : {}),
       onInvalidEnv: (name) =>

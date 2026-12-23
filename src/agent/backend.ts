@@ -9,6 +9,7 @@
 import type { WorkspaceRuntime } from '../runtime.js'
 import { confinedUpload, type ConfinedUploadInput, type ConfinedUploadResult } from '../sftp/confined-upload.js'
 import { IDENTITY_VIEW, type PathView } from '../ssh/path-view.js'
+import { posixExportPrefix } from '../secrets/private-env.js'
 
 export interface RemoteStat {
   type: 'dir' | 'file' | 'symlink' | 'other'
@@ -23,6 +24,8 @@ export interface RunOptions {
   /** 每个输出流保留的最大字节数（保留尾部 —— 报错通常在最后）。 */
   maxBytes: number
   signal?: AbortSignal
+  /** 私有环境变量：只在这一条命令的进程环境里生效，不写远端的任何文件。只有模型发起的 bash 会带，glob / grep 不带。 */
+  env?: Record<string, string>
 }
 
 export interface RunResult {
@@ -170,7 +173,10 @@ export class SshAgentBackend implements AgentBackend {
     const connection = await this.rt.pool.acquire(this.hostId, 'agent', () => this.rt.resolveHost(this.hostId))
     // 登录 shell（加载 PATH 等环境），优先 bash，精简系统退回 sh。
     // 工作目录不存在时明确报错，而不是在家目录里执行（那可能在错误的地方改文件）。
+    // 私有环境变量在外层 export、由 exec 出来的 shell 继承：这样值只短暂出现在外层 shell 的命令行里，
+    // 真正执行命令的进程（及其子进程）的命令行里没有它；拼进 `bash -lc '...'` 的话，命令跑多久它就在 ps 里挂多久。
     const script =
+      posixExportPrefix(options.env ?? {}) +
       `cd ${sq(options.cwd)} 2>/dev/null || { echo "workdir not found: ${options.cwd.replace(/["\\$`]/g, '')}" >&2; exit 1; }; ` +
       `if command -v bash >/dev/null 2>&1; then exec bash -lc ${sq(command)}; else exec sh -lc ${sq(command)}; fi`
     return await new Promise<RunResult>((resolve, reject) => {

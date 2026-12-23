@@ -7,8 +7,10 @@
  *   agent/created → 会话 cwd 反查绑定 → 是远程工作区才在该 Agent 的作用域注册同名工具。
  *   挂载时另补扫一轮已存在的 Agent（宿主 agents.list()）：插件重载后已打开的会话不能丢接管（issue #11）。
  *   注册的定义 = 内置定义（参数、输出 schema、render、界面卡片原样保留）+ 替换后的 execute。
- *   本地会话不接管任何内置工具 → 内置工具的清单与行为与未安装本插件时完全相同。
- *   例外：open_in_sidebar（方案 3.6）本机 / 远程会话都注册（偏好可关），并遮蔽 BS 的 sidebar_open。
+ *   本地会话默认不接管任何内置工具 → 内置工具的清单与行为与未安装本插件时完全相同。
+ *   例外 1：open_in_sidebar（方案 3.6）本机 / 远程会话都注册（偏好可关），并遮蔽 BS 的 sidebar_open。
+ *   例外 2：保险箱里配置了私有环境变量时，本地会话的 shell（注入 + 输出打码）与读文件类工具（只打码）
+ *           被透传式接管 —— 执行的仍是内置实现（见 mountLocalSecrets）。
  *
  * 不用全局「当前主机」路由：dsh-remote 曾因此把 A 会话的命令打到 B 会话的机器上（其 issue #25）。
  */
@@ -37,6 +39,8 @@ import type { AttachmentService } from './upload-source.js'
 import { createRemotePresent, turnBoundarySourceOf, type PresentExec } from './present-tool.js'
 import { openToolDefinition, type OpenToolDeps } from './open-tool.js'
 import { BS_OPEN_TOOL_NAME, OPEN_TOOL_NAME } from '../wire/open-in-sidebar.js'
+import { createMasker, resolvePrivateEnv, withNotInjectedHint } from '../secrets/private-env.js'
+import { posixRename, pwshRename, type LocalEnvCarrier } from '../secrets/local-env.js'
 
 interface ToolDefinitionLike {
   name: string
@@ -83,6 +87,22 @@ const LOCAL_FILE_AND_SHELL_TOOLS = ['read', 'write', 'edit', 'glob', 'grep', 'ba
 /** PTC 根注册表唯一的直接调用入口（@deepseek-ai/dsh-tools 的 RUN_CODE_NAME；旧宿主没有该导出，这里写死）。 */
 const RUN_CODE_TOOL = 'run_code'
 
+/**
+ * 本地会话里注入私有环境变量的 shell 工具 → 各自的改名前缀写法（前缀里没有值，见 secrets/local-env.ts）。
+ * cmd 不在其中：set 语句遇到值里的引号 / 百分号不可靠，宁可不注入。
+ */
+const LOCAL_SECRET_SHELLS: Record<string, (names: string[]) => string> = {
+  bash: posixRename,
+  pwsh: pwshRename,
+  powershell: pwshRename
+}
+
+/**
+ * 本地会话里只打码、不注入的工具：都是「把本机内容读进模型上下文」的出口
+ *（cmd 的输出、文件读取与搜索、后台任务的输出）。宿主没有的工具跳过。
+ */
+const LOCAL_SECRET_MASK_ONLY = ['cmd', 'read', 'grep', 'job_output']
+
 export interface AgentToolsDeps {
   rt: WorkspaceRuntime
   bindings: BindingStore
@@ -118,6 +138,8 @@ export interface AgentToolsDeps {
    * 提示词以它为准而不是只看主机配置：两者在同步完成前的瞬间可能不一致。
    */
   localShellAgents?: WeakSet<object>
+  /** 本地会话注入私有环境变量的载体（宿主 shellEnv）。不传或未就绪 = 本地只打码、不注入。 */
+  localEnv?: LocalEnvCarrier
 }
 
 /**
@@ -244,12 +266,47 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
     return resolved?.mode
   }
 
+  /**
+   * 对工具返回值里的私有环境变量值打码（[REDACTED:名称]）。每次现取：保存 / 删除变量、解锁保险箱后下一次调用即生效。
+   * 没有变量或保险箱上锁时原样返回（上锁时本来也没有注入）。绝不抛错 —— 打码失败不能让命令结果丢掉。
+   */
+  const mask = <T,>(value: T): T => {
+    try {
+      const masker = createMasker(deps.rt.vault)
+      return masker === undefined ? value : masker(value)
+    } catch {
+      return value
+    }
+  }
+
+  /** 执行工具并对结果打码；抛出的错误同样会进模型上下文，消息也要打码。 */
+  const masked = async (run: () => Promise<unknown>): Promise<unknown> => {
+    try {
+      return mask(await run())
+    } catch (error) {
+      if (error instanceof Error) {
+        const message = mask(error.message)
+        // 原地改消息：保留错误的类型与 code，宿主据此分类。
+        if (message !== error.message) {
+          try {
+            error.message = message
+          } catch {
+            throw new Error(message)
+          }
+        }
+      }
+      throw error
+    }
+  }
+
   const envFor = (binding: RemoteBinding, caps: ReadCaps): RemoteToolEnv => ({
     binding,
     backend: backendFor(binding),
     preimages: deps.preimages,
     caps,
     sandboxMode,
+    // 生效范围按占位目录（绑定的本机路径）匹配，与本地工作区用同一种写法。
+    privateEnv: () => resolvePrivateEnv(deps.rt.vault, binding.localPath),
     observe: (target, observation, exec) => c.emit('fs/observed', target, observation, exec),
     intent: async (event, target, exec) =>
       typeof c.waterfall === 'function' ? await c.waterfall(event, target, exec, () => Promise.resolve(undefined)) : undefined
@@ -426,11 +483,103 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
     return result
   }
 
+  // ---------------------------------------------------------------- 私有环境变量（本地会话）
+  /** 每个本地 Agent 的私有环境变量清理函数（撤销保险箱订阅与工具接管）。 */
+  const secretOffs = new Map<AgentLike, () => void>()
+
+  /**
+   * 本地会话：接管内置 shell（注入私有环境变量 + 输出打码）与读文件类工具（只打码）。
+   *
+   * 接管副本 = 内置定义原样 + 换掉的 execute，execute 里仍然调内置实现 —— 所以执行模式（host / origin / resolveHost）
+   * 保持内置的声明不动（与远程接管不同：那边换成了自己的实现，要声明 independent）。
+   *
+   * 只在保险箱里确实配置了私有环境变量时才接管，随保险箱写盘即时注册 / 撤销：
+   * 没配置变量的用户，本地会话的内置工具与未安装本插件时完全相同。
+   */
+  const mountLocalSecrets = (agent: AgentLike, tools: ScopedTools): void => {
+    // inject 回调可能因 tools 服务重建而重跑：先清掉上一轮的订阅。
+    secretOffs.get(agent)?.()
+    const session = agent.session.id ?? '?'
+
+    const register = (): (() => void) => {
+      const offs: Array<() => void> = []
+      const taken: string[] = []
+      for (const name of [...Object.keys(LOCAL_SECRET_SHELLS), ...LOCAL_SECRET_MASK_ONLY]) {
+        try {
+          const builtin = tools.get(name, agent)
+          if (builtin === undefined) continue
+          const prefixOf = LOCAL_SECRET_SHELLS[name]
+          offs.push(
+            tools.register({
+              ...builtin,
+              execute: (args: unknown, exec: unknown) =>
+                masked(async () => {
+                  const command = (args as { command?: unknown } | null)?.command
+                  // exec.host 有值 = 宿主自己的执行主机功能把命令派到了别的机器：shellEnv 只管本机，不注入。
+                  const away = (exec as { host?: unknown }).host !== undefined
+                  if (prefixOf === undefined || typeof command !== 'string' || command.trim() === '' || away) return await builtin.execute(args, exec)
+                  // 每次调用现取：按会话当前 cwd 匹配生效范围，保存 / 解锁后下一条命令即生效。
+                  const privateEnv = resolvePrivateEnv(deps.rt.vault, (exec as ToolExec).agent?.session.header.cwd ?? agent.session.header.cwd)
+                  const names = deps.localEnv?.prepare(exec as object, privateEnv.env) ?? []
+                  try {
+                    // 改名语句单独成行：命令报错时 PowerShell 会回显出错的那一行，不该带上这段前缀。
+                    const value = await builtin.execute(names.length === 0 ? args : { ...(args as object), command: `${prefixOf(names)}\n${command}` }, exec)
+                    return privateEnv.locked ? withNotInjectedHint(value) : value
+                  } finally {
+                    deps.localEnv?.release(exec as object)
+                  }
+                })
+            })
+          )
+          taken.push(name)
+        } catch (error) {
+          deps.rt.log.error('', 'agent', `私有环境变量：接管本地工具 ${name} 失败`, error)
+        }
+      }
+      // 一个 shell 也没接管到（如 PTC 根下拿不到内置定义）：变量不会注入，留一条日志便于排查。
+      if (!taken.some((name) => LOCAL_SECRET_SHELLS[name] !== undefined)) {
+        deps.rt.log.warn('', 'agent', `私有环境变量：本地会话里没有可接管的 shell 工具，变量不会注入（${session}）。`)
+      } else {
+        deps.rt.log.info('', 'agent', `私有环境变量：本地会话已接管 ${taken.join(', ')}（注入 / 输出打码，${session}）。`)
+      }
+      return () => {
+        for (const off of offs.reverse()) {
+          try {
+            off()
+          } catch {
+            /* 作用域已随 Agent 释放：注册已被一并撤下 */
+          }
+        }
+      }
+    }
+
+    let off: (() => void) | undefined
+    const sync = (): void => {
+      let on = false
+      try {
+        on = deps.rt.vault.hasSecrets()
+      } catch {
+        /* 保险箱读不了：按没有变量处理，不接管 */
+      }
+      if (on && off === undefined) off = register()
+      else if (!on && off !== undefined) {
+        off()
+        off = undefined
+      }
+    }
+    sync()
+    const unsubscribe = deps.subscribeHosts?.(sync) ?? (() => undefined)
+    secretOffs.set(agent, () => {
+      unsubscribe()
+      off?.()
+      off = undefined
+      secretOffs.delete(agent)
+    })
+  }
+
   const attach = (agent: AgentLike): void => {
     if (scopes.has(agent)) return
     const binding = deps.bindings.resolve(agent.session?.header?.cwd)
-    // 本机会话只有 open_in_sidebar 需要注册；它没启用（未传开关）时本机会话保持零注册。
-    if (binding === undefined && openSwitch === undefined) return
 
     const fiber = agent.ctx.inject(['tools'], (scoped) => {
       if (openSwitch !== undefined) {
@@ -441,7 +590,16 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
           deps.rt.log.error(binding?.hostId ?? '', 'agent', `注册 ${OPEN_TOOL_NAME} 失败`, error)
         }
       }
-      if (binding === undefined) return
+      if (binding === undefined) {
+        // 本机会话：除 open_in_sidebar 外，只在配置了私有环境变量时接管 shell / 读文件工具（见 mountLocalSecrets）。
+        // 单独 try：这里抛错会让 cordis 回滚本回调里的全部注册。
+        try {
+          mountLocalSecrets(agent, scoped.tools)
+        } catch (error) {
+          deps.rt.log.error('', 'agent', '私有环境变量：挂载本地会话接管失败', error)
+        }
+        return
+      }
       const tools = scoped.tools
       /**
        * 必须按「该 Agent 的视图」查内置工具：DSH 0.1.7 起内置工具注册在 preset 作用域（Agent 的祖先），
@@ -502,7 +660,8 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
           withExecute(builtin, async (args: unknown, exec: unknown) => {
             guard(binding, exec as ToolExec)
             await ensureRoot()
-            return await run(args as never, exec as ToolExec)
+            // 远程工具的返回值就是模型看到的内容来源：统一在这里对私有环境变量的值打码。
+            return await masked(() => run(args as never, exec as ToolExec))
           })
         )
         return true
@@ -529,10 +688,10 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
             if (p !== undefined && isLocalHostPath(binding, p) && safeKeepLocalFiles(deps, binding.hostId)) {
               // 本机分支留痕：开关打开后每次本机读写都记一条，事后能查「谁在什么时候碰了本机文件」。
               deps.rt.log.info(binding.hostId, 'agent', `本机文件分支（allowLocalFiles）：${name} ${p}（${agent.session.id ?? '?'}）`)
-              return await builtin.execute(args, exec)
+              return await masked(() => builtin.execute(args, exec))
             }
             await ensureRoot()
-            return await run(args as never, exec as ToolExec)
+            return await masked(() => run(args as never, exec as ToolExec))
           })
         )
         return true
@@ -560,14 +719,12 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
       }
       const registerRemoteBash = (): boolean => {
         if (deps.defineTool === undefined) return false
-        tools.register(
-          deps.defineTool(
-            remoteBashDefinition(binding, env, (b, e) => {
-              guard(b, e)
-              return ensureRoot()
-            })
-          )
-        )
+        const definition = remoteBashDefinition(binding, env, (b, e) => {
+          guard(b, e)
+          return ensureRoot()
+        })
+        // 自带定义的远程 bash 同样打码（与包装内置定义的那条路径一致）。
+        tools.register(deps.defineTool({ ...definition, execute: (args: unknown, exec: unknown) => masked(() => definition.execute(args, exec)) }))
         return true
       }
       /**
@@ -682,6 +839,7 @@ export function mountAgentTools(ctx: Context, deps: AgentToolsDeps): () => void 
     shellOffs.get(agent)?.()
     deps.localShellAgents?.delete(agent)
     openOffs.get(agent)?.()
+    secretOffs.get(agent)?.()
     void fiber.dispose()
   }
 
@@ -783,7 +941,7 @@ export function remotePromptText(binding: RemoteBinding | undefined, hostLabel: 
 }
 
 /** 本机没有内置 bash（Windows 上只有 pwsh）时的远程 bash 定义，契约与内置 bash 的前台结果一致。 */
-function remoteBashDefinition(binding: RemoteBinding, env: RemoteToolEnv, guard: (b: RemoteBinding, e: ToolExec) => void | Promise<void>): unknown {
+function remoteBashDefinition(binding: RemoteBinding, env: RemoteToolEnv, guard: (b: RemoteBinding, e: ToolExec) => void | Promise<void>): ToolDefinitionLike {
   return {
     name: 'bash',
     description:

@@ -29,7 +29,9 @@ const READ_ONLY = new Set<MethodName>([
   // 远程访问页 5 秒轮询一次；它的写入也不影响主机 / 终端状态，不必连带刷新整页。
   'lan',
   'listSecrets',
-  'revealSecret'
+  'revealSecret',
+  // 只改私有环境变量页的显示顺序，与主机 / 终端状态无关。
+  'arrangeSecrets'
 ])
 
 export interface HostKeyAlert {

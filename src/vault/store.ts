@@ -78,6 +78,8 @@ interface VaultFileShape {
   groups: Record<string, StoredGroup>
   /** 私有环境变量（按 id）。旧文件没有这个键，读入时补空表。 */
   secrets: Record<string, StoredSecret>
+  /** 私有环境变量的分组名（按显示顺序；空分组也保留）。只用于管理页面。 */
+  secretGroups: string[]
 }
 
 // ------------------------------------------------------------------ 错误
@@ -116,12 +118,20 @@ export interface SecretInput {
   value?: string
   note?: string
   scopes: string[]
+  /** 所属分组；缺省 = 不改，空串 = 未分组。不存在的分组会自动建立。 */
+  group?: string
+}
+
+/** 私有环境变量在管理页面上的完整排列：分组顺序 + 变量顺序及归属（group 为空串 = 未分组）。 */
+export interface SecretLayout {
+  groups: string[]
+  items: Array<{ id: string; group: string }>
 }
 
 /** 环境变量名的合法形式（POSIX）。名字会被拼进 export / $env: 语句，必须白名单校验。 */
 export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 
-const emptyShape = (): VaultFileShape => ({ version: 1, salt: '', hosts: {}, groups: {}, secrets: {} })
+const emptyShape = (): VaultFileShape => ({ version: 1, salt: '', hosts: {}, groups: {}, secrets: {}, secretGroups: [] })
 
 /**
  * 主机保险箱。
@@ -166,7 +176,8 @@ export class Vault {
         ...(parsed.verifier !== undefined ? { verifier: parsed.verifier } : {}),
         hosts: parsed.hosts ?? {},
         groups: parsed.groups ?? {},
-        secrets: parsed.secrets ?? {}
+        secrets: parsed.secrets ?? {},
+        secretGroups: groupNames(parsed.secretGroups)
       }
     } catch (cause) {
       // 保险箱损坏必须显式报错：静默重置等于把用户的主机全删了。
@@ -562,20 +573,50 @@ export class Vault {
 
     const now = new Date().toISOString()
     const note = input.note?.trim()
+    const group = input.group === undefined ? existing?.group : input.group.trim()
     const hasValue = input.value !== undefined && input.value !== ''
     const record: StoredSecret = {
       id: existing?.id ?? randomUUID(),
       name,
       ...(note !== undefined && note !== '' ? { note } : {}),
       scopes: input.scopes,
+      ...(group !== undefined && group !== '' ? { group } : {}),
+      ...(existing?.order !== undefined ? { order: existing.order } : {}),
       value: hasValue ? sealWith(this.requireKey(), input.value as string) : (existing as StoredSecret).value,
       maskable: hasValue ? (input.value as string).length >= SECRET_MASK_MIN_LENGTH : (existing as StoredSecret).maskable,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now
     }
     this.data.secrets[record.id] = record
+    this.data.secretGroups = groupNames([...this.data.secretGroups, record.group])
     this.persist()
     return viewSecret(record)
+  }
+
+  /** 私有环境变量的分组名（按显示顺序）。 */
+  listSecretGroups(): string[] {
+    this.load()
+    return [...this.data.secretGroups]
+  }
+
+  /**
+   * 整体保存管理页面上的分组与顺序。只动显示信息，不碰密文，所以不需要解锁。
+   * 界面提交的可能是稍旧的列表：已不存在的 id 忽略；列表里没有的变量排到最后，所属分组还在就保留。
+   */
+  arrangeSecrets(layout: SecretLayout): void {
+    this.load()
+    const groups = groupNames(layout.groups)
+    const placed = new Map(layout.items.map((item, order) => [item.id, { group: item.group.trim(), order }]))
+    for (const secret of Object.values(this.data.secrets)) {
+      const spot = placed.get(secret.id)
+      const group = spot === undefined ? secret.group : spot.group
+      if (group !== undefined && groups.includes(group)) secret.group = group
+      else delete secret.group
+      if (spot === undefined) delete secret.order
+      else secret.order = spot.order
+    }
+    this.data.secretGroups = groups
+    this.persist()
   }
 
   /** 删除私有环境变量。不需要解锁（与删除主机一致）。 */
@@ -592,18 +633,19 @@ export class Vault {
    * 明文导出。忘记主密码 = 主机库报废，所以必须提供备份出口。
    * 需要解锁；导出内容包含全部凭据，调用方负责提醒用户妥善保存。
    */
-  exportPlain(): { hosts: HostRecord[]; groups: GroupRecord[]; secrets: SecretRecord[] } {
+  exportPlain(): { hosts: HostRecord[]; groups: GroupRecord[]; secrets: SecretRecord[]; secretGroups: string[] } {
     this.load()
     const key = this.requireKey()
     return {
       hosts: Object.values(this.data.hosts).map((h) => decryptHost(h, key)),
       groups: Object.values(this.data.groups).map((g) => decryptGroup(g, key)),
-      secrets: Object.values(this.data.secrets).map((s) => decryptSecret(s, key))
+      secrets: Object.values(this.data.secrets).map((s) => decryptSecret(s, key)),
+      secretGroups: [...this.data.secretGroups]
     }
   }
 
   /** 从明文备份导入。同 id / 同路径覆盖。需要解锁。 */
-  importPlain(payload: { hosts?: HostRecord[]; groups?: GroupRecord[]; secrets?: SecretRecord[] }): {
+  importPlain(payload: { hosts?: HostRecord[]; groups?: GroupRecord[]; secrets?: SecretRecord[]; secretGroups?: string[] }): {
     hosts: number
     groups: number
     secrets: number
@@ -633,6 +675,8 @@ export class Vault {
           value: secret.value,
           ...(typeof secret.note === 'string' && secret.note !== '' ? { note: secret.note } : {}),
           scopes: Array.isArray(secret.scopes) ? secret.scopes.filter((s): s is string => typeof s === 'string' && s !== '') : [],
+          ...(groupNames([secret.group]).length > 0 ? { group: (secret.group as string).trim() } : {}),
+          ...(typeof secret.order === 'number' && Number.isFinite(secret.order) ? { order: secret.order } : {}),
           createdAt: typeof secret.createdAt === 'string' ? secret.createdAt : now,
           updatedAt: typeof secret.updatedAt === 'string' ? secret.updatedAt : now
         },
@@ -640,6 +684,11 @@ export class Vault {
       )
       secrets += 1
     }
+    this.data.secretGroups = groupNames([
+      ...this.data.secretGroups,
+      ...(Array.isArray(payload.secretGroups) ? payload.secretGroups : []),
+      ...Object.values(this.data.secrets).map((s) => s.group)
+    ])
     this.persist()
     return { hosts, groups, secrets }
   }
@@ -877,6 +926,12 @@ function stripGroup(stored: StoredGroup): GroupRecord {
 function viewGroup(stored: StoredGroup): GroupView {
   const { auth, proxy, ...rest } = stored.defaults
   return { ...stored, defaults: { ...rest, auth: viewAuth(auth), proxy: viewProxy(proxy) } }
+}
+
+/** 分组名清单规范化：去空白、去空、去重，保持顺序。来源可能是旧文件或手改过的备份，类型不可信。 */
+function groupNames(input: unknown): string[] {
+  if (!Array.isArray(input)) return []
+  return [...new Set(input.filter((g): g is string => typeof g === 'string').map((g) => g.trim()).filter((g) => g !== ''))]
 }
 
 function encryptSecret(record: SecretRecord, key: Buffer | null): StoredSecret {

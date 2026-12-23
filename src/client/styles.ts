@@ -650,6 +650,23 @@ export const CSS = `
 .dshws-set-note[data-tone="ok"] { color: var(--dsw-alias-state-success-primary); }
 .dshws-set-actions { gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 /* 私有环境变量 */
+.dshws-secrets-list { margin-top: 10px; }
+.dshws-secrets-group { margin-bottom: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; }
+.dshws-secrets-group > .dshws-group-head { border-top: 0; border-radius: 9px; }
+.dshws-secrets-group > .dshws-group-head .dshws-group-actions { visibility: visible; }
+.dshws-secrets-group > .dshws-group-head .dshws-group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dshws-secrets-group > .dshws-secrets-rows { padding: 0 12px; }
+.dshws-secrets-group[data-drop="into"] { box-shadow: inset 0 0 0 2px var(--dsw-alias-state-business-primary); }
+.dshws-secrets-group[data-drop="before"] { box-shadow: 0 -3px 0 -1px var(--dsw-alias-state-business-primary); }
+.dshws-secrets-group[data-drop="after"] { box-shadow: 0 3px 0 -1px var(--dsw-alias-state-business-primary); }
+.dshws-secrets-group[data-dragging="true"], .dshws-secrets-rows > .dshws-set-row[data-dragging="true"] { opacity: .45; }
+.dshws-secrets-rows > .dshws-set-row { gap: 12px; }
+.dshws-secrets-rows > .dshws-set-row[data-drop="before"] { box-shadow: inset 0 2px 0 var(--dsw-alias-state-business-primary); }
+.dshws-secrets-rows > .dshws-set-row[data-drop="after"] { box-shadow: inset 0 -2px 0 var(--dsw-alias-state-business-primary); }
+.dshws-secrets-grip { flex-shrink: 0; display: inline-flex; padding: 4px 2px; border-radius: 4px; color: var(--dsw-alias-label-tertiary); cursor: grab; }
+.dshws-secrets-grip:hover { color: var(--dsw-alias-label-primary); }
+.dshws-secrets-grip:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); }
+.dshws-secrets-hint { padding: 12px 0; font-size: 12px; text-align: center; color: var(--dsw-alias-label-tertiary); }
 .dshws-secrets-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dshws-secrets-empty { padding: 14px 0; font-size: 13px; color: var(--dsw-alias-label-tertiary); }
 .dshws-secrets-value { margin-top: 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow-y: auto; }

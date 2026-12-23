@@ -199,6 +199,11 @@ export function privateEnvPromptText(privateEnv: PrivateEnv, remote: boolean): s
     remote
       ? 'They are set in the environment of every bash command you run on the remote host: reference them by name (e.g. "$NAME"). They are not available to local shells.'
       : 'They are set in the environment of every shell command you run: reference them by name ($env:NAME in pwsh / powershell, "$NAME" in bash). They are not set for cmd.',
+    [
+      'If the code or tool you run reads a different variable name, map it yourself in the same command:',
+      remote ? 'TARGET="$NAME" <command>.' : '$env:TARGET = $env:NAME; <command> in pwsh / powershell, TARGET="$NAME" <command> in bash.',
+      'Choose the names from the code, the notes above and what the user asked for; do not rename variables in the code just to match. Every command runs in a fresh process, so repeat the mapping in each command that needs it. If several variables could fit (for example test and production credentials) and the user has not said which, ask first. Tell the user which mapping you used.'
+    ].join(' '),
     'Their values are intentionally hidden from you and appear as [REDACTED:NAME] in tool output. Use the variables as they are; do not print, encode, split or otherwise try to reveal their values, do not write the values into files, and do not ask the user to paste them into the conversation.'
   ].join('\n')
 }

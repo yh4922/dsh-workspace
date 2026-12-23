@@ -149,8 +149,11 @@ export interface MethodIO {
   logs: [{ hostId?: string; limit?: number }, ConnectionLogEntry[]]
   clearLogs: [{ hostId?: string }, { ok: true }]
   forgetHostKey: [{ id: string }, { ok: true }]
-  exportVault: [Record<string, never>, { hosts: HostRecord[]; groups: GroupRecord[]; secrets: SecretRecord[] }]
-  importVault: [{ hosts?: HostRecord[]; groups?: GroupRecord[]; secrets?: SecretRecord[] }, { hosts: number; groups: number; secrets: number }]
+  exportVault: [Record<string, never>, { hosts: HostRecord[]; groups: GroupRecord[]; secrets: SecretRecord[]; secretGroups: string[] }]
+  importVault: [
+    { hosts?: HostRecord[]; groups?: GroupRecord[]; secrets?: SecretRecord[]; secretGroups?: string[] },
+    { hosts: number; groups: number; secrets: number }
+  ]
   openTerminal: [OpenTerminalInput, TerminalView]
   closeTerminal: [{ id: string }, { ok: true }]
   renameTerminal: [{ id: string; title: string }, TerminalView]
@@ -260,6 +263,8 @@ export interface MethodIO {
   deleteSecret: [{ id: string }, { ok: true }]
   /** 取单条的值（界面点「查看」时才调用）。需要解锁。 */
   revealSecret: [{ id: string }, { value: string }]
+  /** 保存管理页面上的分组与顺序（整体提交）。只影响显示，不需要解锁。 */
+  arrangeSecrets: [{ groups: string[]; items: Array<{ id: string; group: string }> }, { ok: true }]
 }
 
 export interface SaveSecretInput {
@@ -269,6 +274,8 @@ export interface SaveSecretInput {
   note?: string
   /** 生效工作区的本机路径；空数组 = 全部工作区。 */
   scopes: string[]
+  /** 所属分组；缺省 = 不改，空串 = 未分组。 */
+  group?: string
 }
 
 /** 可作为生效范围的工作区。path 是本机路径（远程工作区为占位目录），detail 供界面展示。 */
@@ -281,6 +288,8 @@ export interface SecretWorkspaceView {
 
 export interface SecretsOutput {
   secrets: SecretView[]
+  /** 分组名（按显示顺序，含空分组）。 */
+  groups: string[]
   workspaces: SecretWorkspaceView[]
 }
 

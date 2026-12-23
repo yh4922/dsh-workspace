@@ -219,6 +219,9 @@ export interface SecretRecord {
    * 同名时指定了工作区的条目覆盖全局条目。
    */
   scopes: string[]
+  /** 管理页面上的分组与排列位置：只影响显示，不参与注入与同名优先级。缺省 = 未分组 / 未手动排过。 */
+  group?: string
+  order?: number
   createdAt: string
   updatedAt: string
 }
@@ -229,6 +232,8 @@ export interface SecretView {
   name: string
   note?: string
   scopes: string[]
+  group?: string
+  order?: number
   /** 值长度达到打码下限（见 SECRET_MASK_MIN_LENGTH）；false 时输出里不会打码，界面要提醒。 */
   maskable: boolean
   createdAt: string

@@ -8,6 +8,7 @@ import type { OpenShellOptions, ShellChannel, ShellOpener } from './registry.js'
 import { execFromEither } from '../ssh/path-view.js'
 import { resolvePrivateEnv } from '../secrets/private-env.js'
 import { execRootOf, isRemoteInside } from '../workspace/bindings.js'
+import { injectEnv } from './env-handshake.js'
 
 /** 环境变量名的合法形式（POSIX）。不合法的名字会被跳过并记日志，而不是拼进命令。 */
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -116,14 +117,21 @@ export function createSshShellOpener(rt: WorkspaceRuntime): ShellOpener {
     // 保险箱上锁时取不到值，终端照常打开，只是没有这些变量。
     const privateEnv = resolvePrivateEnv(rt.vault, workspaceOfTerminal(rt, hostId, options.cwd, cwd)).env
     const env = { ...target.environmentVariables, ...privateEnv }
-    const line = buildStartupLine({
-      ...(Object.keys(env).length > 0 ? { env } : {}),
-      ...(cwd !== undefined ? { cwd } : {}),
-      ...(target.startupCommand !== undefined ? { startupCommand: target.startupCommand } : {}),
+    const exports = buildStartupLine({
+      env,
       onInvalidEnv: (name) =>
         rt.log.warn(hostId, 'terminal', `环境变量名不合法，已跳过：${name}`)
     })
-    if (line !== undefined) channel.write(line)
+    const line = buildStartupLine({
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(target.startupCommand !== undefined ? { startupCommand: target.startupCommand } : {})
+    })
+    if (exports !== undefined) {
+      // 有环境变量时不能直接敲进 shell（会明文回显）：主机级环境变量也可能放了密钥，一并走关回显的通道。
+      injectEnv(channel, exports.trim(), line?.trim(), () =>
+        rt.log.warn(hostId, 'terminal', '终端暂未注入环境变量：远端 shell 没有响应引导命令（可能是 fish 等非 POSIX shell，或启动过慢）。')
+      )
+    } else if (line !== undefined) channel.write(line)
     return channel
   }
 }

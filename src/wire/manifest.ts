@@ -116,7 +116,8 @@ const INPUTS: Record<MethodName, z.ZodType> = {
   importVault: z.object({
     hosts: z.array(z.record(z.string(), z.unknown())).max(10000).optional(),
     groups: z.array(z.record(z.string(), z.unknown())).max(10000).optional(),
-    secrets: z.array(z.record(z.string(), z.unknown())).max(10000).optional()
+    secrets: z.array(z.record(z.string(), z.unknown())).max(10000).optional(),
+    secretGroups: z.array(z.string().max(80)).max(1000).optional()
   }),
   openTerminal: z.object({
     hostId: id,
@@ -204,11 +205,18 @@ const INPUTS: Record<MethodName, z.ZodType> = {
       // Windows 命令行总长上限约 32K，本地注入走命令前缀，单个值不宜过长。
       value: z.string().max(8192).optional(),
       note: z.string().max(200).optional(),
-      scopes: z.array(z.string().min(1).max(4096)).max(200)
+      scopes: z.array(z.string().min(1).max(4096)).max(200),
+      group: z.string().max(80).optional()
     })
     .strict(),
   deleteSecret: z.object({ id }).strict(),
-  revealSecret: z.object({ id }).strict()
+  revealSecret: z.object({ id }).strict(),
+  arrangeSecrets: z
+    .object({
+      groups: z.array(z.string().trim().min(1).max(80)).max(1000),
+      items: z.array(z.object({ id, group: z.string().max(80) }).strict()).max(10000)
+    })
+    .strict()
 }
 
 /** Git 面板仓库列表 / 关联 / 偏好。路径是否可关联由网关在宿主上校验（必须是 git 仓库、与会话同一主机）。 */

@@ -1381,7 +1381,7 @@ export class WorkspaceGateway extends RemoteService {
         seen.add(key)
         workspaces.push({ path: ws.path, title: ws.title ?? baseName(ws.path), detail: ws.path, remote: false })
       }
-      return { secrets: vault.listSecretViews(), workspaces }
+      return { secrets: vault.listSecretViews(), groups: vault.listSecretGroups(), workspaces }
     })
   }
 
@@ -1398,6 +1398,13 @@ export class WorkspaceGateway extends RemoteService {
       const name = this.rt.vault.listSecretViews().find((s) => s.id === input.id)?.name
       this.rt.vault.deleteSecret(input.id)
       if (name !== undefined) this.rt.log.info('', 'config', `已删除私有环境变量 ${name}。`)
+      return { ok: true as const }
+    })
+  }
+
+  arrangeSecrets(input: In<'arrangeSecrets'>): Out<'arrangeSecrets'> {
+    return this.guard(() => {
+      this.rt.vault.arrangeSecrets(input)
       return { ok: true as const }
     })
   }

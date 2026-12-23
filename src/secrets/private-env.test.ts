@@ -62,6 +62,41 @@ describe('保险箱存储', () => {
     expect(vault.getSecretValue(id)).toBe(VALUE)
   })
 
+  it('分组与排序：上锁可用、不影响注入，随改密 / 备份保留', () => {
+    const a = vault.saveSecret({ name: 'A_KEY', value: 'value-a', scopes: [], group: '云存储' })
+    const b = vault.saveSecret({ name: 'B_KEY', value: 'value-b', scopes: [] })
+    const before = resolvePrivateEnv(vault, project)
+    expect(vault.listSecretGroups()).toEqual(['云存储'])
+    vault.lock()
+    vault.arrangeSecrets({
+      groups: ['空组', '测试'],
+      items: [
+        { id: b.id, group: '测试' },
+        { id: 'gone', group: '测试' },
+        { id: a.id, group: '' }
+      ]
+    })
+    vault.unlock('master-pw')
+    expect(resolvePrivateEnv(vault, project)).toEqual(before)
+    const shape = (v: Vault): unknown => v.listSecretViews().map((s) => [s.name, s.group, s.order])
+    const expected = [
+      ['A_KEY', undefined, 2],
+      ['B_KEY', '测试', 0]
+    ]
+    expect(shape(vault)).toEqual(expected)
+    // 编辑时不传分组 = 保留分组与顺序
+    vault.saveSecret({ id: b.id, name: 'B_KEY', scopes: [] })
+    vault.changeMasterPassword('master-pw', 'another-pw')
+    expect(shape(vault)).toEqual(expected)
+    const backup = vault.exportPlain()
+    vault.deleteSecret(b.id)
+    vault.arrangeSecrets({ groups: [], items: [] })
+    vault.importPlain(backup)
+    expect(shape(vault)).toEqual(expected)
+    // 重新读盘（空分组也在）
+    expect(new Vault().listSecretGroups()).toEqual(['空组', '测试'])
+  })
+
   it('拒绝非法变量名与同范围重名', () => {
     vault.saveSecret({ name: 'K', value: 'value-1', scopes: [] })
     vault.saveSecret({ name: 'K', value: 'value-2', scopes: [project] }, sameScope)
@@ -97,6 +132,9 @@ describe('作用域与打码', () => {
     vault.saveSecret({ name: 'API_KEY', value: 'plain-secret-value', note: '测试环境', scopes: [] })
     const text = privateEnvPromptText(resolvePrivateEnv(vault, project), false)
     expect(text).toContain('API_KEY (测试环境)')
+    // 改名映射的写法随会话类型变化：远程只有 bash
+    expect(text).toContain('$env:TARGET = $env:NAME')
+    expect(privateEnvPromptText(resolvePrivateEnv(vault, project), true)).not.toContain('$env:')
     expect(text).not.toContain('plain-secret-value')
   })
 })

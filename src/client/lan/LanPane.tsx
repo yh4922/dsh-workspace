@@ -186,6 +186,11 @@ export function LanPane(props: LanPaneProps) {
           }
           control={<Switch checked={cfg.enabled} label={t('lan.enableTitle')} disabled={disabled} onChange={(next) => void save({ enabled: next })} />}
         />
+        <SettingRow
+          title={t('lan.mobileUiTitle')}
+          desc={t('lan.mobileUiDesc')}
+          control={<Switch checked={cfg.mobileUi} label={t('lan.mobileUiTitle')} disabled={disabled} onChange={(next) => void save({ mobileUi: next })} />}
+        />
         <div className="dshws-lan-addr">
           <div className="dshws-lan-urls">
             <div className="dshws-set-title">{t('lan.urls')}</div>

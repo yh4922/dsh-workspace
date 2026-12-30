@@ -46,7 +46,9 @@ export function normalizeConfig(raw: unknown): LanConfig {
     protocol: v.protocol === 'https' ? 'https' : 'http',
     passwordMode: v.passwordMode === 'fixed' ? 'fixed' : 'random',
     randomIntervalMinutes: int(v.randomIntervalMinutes, LAN_INTERVAL_MIN, LAN_INTERVAL_MAX, d.randomIntervalMinutes),
-    sessionDays: int(v.sessionDays, 1, 365, d.sessionDays)
+    sessionDays: int(v.sessionDays, 1, 365, d.sessionDays),
+    // 旧配置文件没有这个字段：按默认开启，升级后手机端行为不变。
+    mobileUi: typeof v.mobileUi === 'boolean' ? v.mobileUi : d.mobileUi
   }
 }
 

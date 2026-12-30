@@ -251,7 +251,8 @@ function lanSchema() {
       protocol: z.enum(['http', 'https']).optional(),
       passwordMode: z.enum(['fixed', 'random']).optional(),
       randomIntervalMinutes: z.number().int().min(LAN_INTERVAL_MIN).max(LAN_INTERVAL_MAX).optional(),
-      sessionDays: z.number().int().refine((d) => (LAN_SESSION_DAYS as readonly number[]).includes(d), '登录有效期只能是 1 / 7 / 30 天').optional()
+      sessionDays: z.number().int().refine((d) => (LAN_SESSION_DAYS as readonly number[]).includes(d), '登录有效期只能是 1 / 7 / 30 天').optional(),
+      mobileUi: z.boolean().optional()
     })
     .strict()
   return z.discriminatedUnion('op', [

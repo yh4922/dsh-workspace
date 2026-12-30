@@ -179,6 +179,7 @@ export class LanService {
         upstreamAuth: this.upstreamAuth,
         auth: this.auth,
         sessionDays: () => this.config().sessionDays,
+        mobileUi: () => this.config().mobileUi,
         log: (level, message) => this.deps.log(level, message)
       })
       await proxy.start()
@@ -279,6 +280,7 @@ export class LanService {
       next.randomIntervalMinutes = patch.randomIntervalMinutes
     }
     if (patch.sessionDays !== undefined) next.sessionDays = patch.sessionDays
+    if (patch.mobileUi !== undefined) next.mobileUi = patch.mobileUi
     if (patch.enabled !== undefined) next.enabled = patch.enabled
     let fixedHash = data.fixedHash
     if (fixedPassword !== undefined) {
@@ -293,7 +295,7 @@ export class LanService {
       next.enabled !== data.config.enabled || next.host !== data.config.host || next.port !== data.config.port || next.protocol !== data.config.protocol
     this.deps.store.save({ ...data, config: next, ...(fixedHash !== undefined ? { fixedHash } : {}) })
     await this.ensureRandom()
-    // 只有监听参数变化才重启服务：改密码 / 周期 / 有效期不打断已连接的设备。
+    // 只有监听参数变化才重启服务：改密码 / 周期 / 有效期 / 移动端界面不打断已连接的设备。
     if (listenChanged || (next.enabled && this.state !== 'running')) await this.restart()
   }
 

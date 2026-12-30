@@ -13,7 +13,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import type { Duplex } from 'node:stream'
 import { LAN_COOKIE, LAN_PROXY_PREFIX, LAN_WHOAMI_PATH, type LanDevice } from '../wire/lan.js'
 import type { LanAuth } from './auth.js'
-import { MOBILE_ENTRY, hasDesktopCookie, isMobileUserAgent } from '../wire/mobile.js'
+import { MOBILE_ENTRY, MOBILE_PREFIX, hasDesktopCookie, isMobileUserAgent } from '../wire/mobile.js'
 import { LAN_PROXY_MARK } from './local-route.js'
 import { loginPage, pickLang } from './login-page.js'
 import { UpstreamAuthError, requestFor, upstreamAuthority, upstreamOrigin, type UpstreamAuth, type UpstreamTarget } from './upstream.js'
@@ -26,6 +26,8 @@ export interface LanProxyOptions {
   upstreamAuth: UpstreamAuth
   auth: LanAuth
   sessionDays: () => number
+  /** 是否启用插件自带的移动端界面；每次请求现读，切换后无需重启服务。 */
+  mobileUi: () => boolean
   log: (level: 'info' | 'warn', message: string) => void
 }
 
@@ -130,6 +132,11 @@ export function shouldRedirectToMobile(req: Pick<IncomingMessage, 'method' | 'he
   if (pathname !== '/' || !wantsHtml(req)) return false
   if (!isMobileUserAgent(req.headers['user-agent'])) return false
   return !hasDesktopCookie(req.headers.cookie)
+}
+
+/** 移动端界面关闭时，H5 页面本身（旧书签、已打开的标签刷新）改回官方首页；静态资源与端口转发子路径不动。 */
+export function shouldLeaveMobile(req: Pick<IncomingMessage, 'method' | 'headers'>, pathname: string): boolean {
+  return (pathname === MOBILE_PREFIX || pathname === MOBILE_ENTRY || pathname === `${MOBILE_ENTRY}index.html`) && wantsHtml(req)
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown, extra: OutgoingHttpHeaders = {}): void {
@@ -283,11 +290,12 @@ export function createLanProxy(options: LanProxyOptions): LanProxy {
       return
     }
     // 代理自己应答：浏览器端据此判断「经代理访问」（启用 H5 外壳、远程访问配置只读）。
-    if (pathname === LAN_WHOAMI_PATH) return sendJson(res, 200, { proxied: true })
+    if (pathname === LAN_WHOAMI_PATH) return sendJson(res, 200, { proxied: true, mobileUi: options.mobileUi() })
     // 放在门禁之后：未登录先去登录页，登录完回到 / 再走这里，H5 不用自己处理登录。
-    if (shouldRedirectToMobile(req, pathname)) {
+    const mobileUi = options.mobileUi()
+    if (mobileUi ? shouldRedirectToMobile(req, pathname) : shouldLeaveMobile(req, pathname)) {
       // Vary：同一 URL 按 UA / cookie 给出不同结果，不能被任何缓存复用。
-      res.writeHead(302, { location: MOBILE_ENTRY, 'cache-control': 'no-store', vary: 'User-Agent, Cookie' })
+      res.writeHead(302, { location: mobileUi ? MOBILE_ENTRY : '/', 'cache-control': 'no-store', vary: 'User-Agent, Cookie' })
       res.end()
       return
     }

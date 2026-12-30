@@ -14,7 +14,7 @@ let cached: Promise<LanWhoami> | undefined
 export function whoami(): Promise<LanWhoami> {
   cached ??= fetch(LAN_WHOAMI_PATH, { credentials: 'same-origin', cache: 'no-store' })
     .then((r): Promise<LanWhoami> | LanWhoami => (r.ok ? (r.json() as Promise<LanWhoami>) : { proxied: false }))
-    .then((v) => ({ proxied: v.proxied === true, ...(typeof v.localKey === 'string' ? { localKey: v.localKey } : {}) }))
+    .then((v) => ({ proxied: v.proxied === true, ...(typeof v.localKey === 'string' ? { localKey: v.localKey } : {}), mobileUi: v.mobileUi !== false }))
     .catch(() => ({ proxied: false }))
   return cached
 }

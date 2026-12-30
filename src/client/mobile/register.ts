@@ -29,7 +29,8 @@ export function registerMobileShell(ctx: ClientContext, t: Translate, api: Works
   let disposed = false
   const disposers: Array<() => void> = []
   void whoami().then((w) => {
-    if (disposed || !w.proxied) return
+    // 「使用移动端专用界面」关闭：不跳 H5 页面也不注册外壳，手机上完全交给官方页面自适应。
+    if (disposed || !w.proxied || w.mobileUi === false) return
     // 兜底：反代按 UA 302 到 H5 独立页面，UA 判不出来（如「请求桌面网站」、套壳浏览器）时由这里按视口补跳。
     if (wantsMobilePage()) {
       location.replace(MOBILE_ENTRY)

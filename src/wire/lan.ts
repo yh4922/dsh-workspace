@@ -24,6 +24,8 @@ export interface LanConfig {
   randomIntervalMinutes: number
   /** 登录有效期（天）。 */
   sessionDays: number
+  /** 手机访问时用插件自带的移动端界面；关闭则用 DSH 官方页面（由官方自适应手机屏幕）。 */
+  mobileUi: boolean
 }
 
 export const LAN_DEFAULT_CONFIG: LanConfig = {
@@ -33,7 +35,8 @@ export const LAN_DEFAULT_CONFIG: LanConfig = {
   protocol: 'http',
   passwordMode: 'random',
   randomIntervalMinutes: 60,
-  sessionDays: 7
+  sessionDays: 7,
+  mobileUi: true
 }
 
 /** 随机密码刷新周期预设（分钟）。 */
@@ -93,6 +96,7 @@ export interface LanConfigPatch {
   passwordMode?: LanPasswordMode
   randomIntervalMinutes?: number
   sessionDays?: number
+  mobileUi?: boolean
 }
 
 export type LanInput =
@@ -112,6 +116,8 @@ export const LAN_WHOAMI_PATH = '/dsh-workspace/lan/whoami'
 export interface LanWhoami {
   proxied: boolean
   localKey?: string
+  /** 仅经代理时有意义：是否启用插件自带的移动端界面（LanConfig.mobileUi）。 */
+  mobileUi?: boolean
 }
 
 /** 代理自己的路径前缀（登录页、登录、登出），不会转发给宿主。 */

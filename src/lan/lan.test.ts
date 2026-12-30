@@ -13,7 +13,7 @@ import path from 'node:path'
 import type { AddressInfo } from 'node:net'
 import { WebSocket, WebSocketServer } from 'ws'
 import { fileProtector } from '../vault/auto-unlock.js'
-import { LanStore } from './store.js'
+import { LanStore, normalizeConfig } from './store.js'
 import { LanService } from './service.js'
 import { createSelfSigned } from './cert.js'
 import { hashPassword, verifyPassword } from './password.js'
@@ -181,7 +181,7 @@ describe('局域网访问代理', () => {
   it('whoami：经代理返回 proxied=true，不下发本机凭证；宿主路由带代理标记也不下发', async () => {
     const cookie = await login(await enable())
     const r = await http(port, 'GET', LAN_WHOAMI_PATH, { cookie })
-    expect(JSON.parse(r.body)).toEqual({ proxied: true })
+    expect(JSON.parse(r.body)).toEqual({ proxied: true, mobileUi: true })
     const direct = await http(up.port, 'GET', LAN_WHOAMI_PATH, { cookie: HOST_COOKIE, host: `127.0.0.1:${up.port}` })
     expect(JSON.parse(direct.body)).toEqual({ proxied: false, localKey: 'secret-key' })
     const marked = await http(up.port, 'GET', LAN_WHOAMI_PATH, { cookie: HOST_COOKIE, host: `127.0.0.1:${up.port}`, [LAN_PROXY_MARK]: '1' })
@@ -229,6 +229,42 @@ describe('局域网访问代理', () => {
     await login('abcd1234')
   })
 
+  it('移动端界面开关：默认跳 H5；关闭后首页走官方页面、H5 旧地址转回首页，且不重启服务', async () => {
+    const cookie = await login(await enable())
+    const phone = {
+      cookie,
+      accept: 'text/html',
+      'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
+    }
+    expect((await http(port, 'GET', '/', phone)).headers.location).toBe('/dsh-workspace/m/')
+    expect((await http(port, 'GET', '/dsh-workspace/m/', phone)).status).toBe(200)
+
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/remote.mux`, { headers: { cookie } })
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve())
+      ws.once('error', reject)
+    })
+    const off = await lan.handle({ op: 'save', localKey: lan.localKey, patch: { mobileUi: false } })
+    expect(off.config.mobileUi).toBe(false)
+    expect(ws.readyState).toBe(WebSocket.OPEN)
+    ws.close()
+
+    const home = await http(port, 'GET', '/', phone)
+    expect([home.status, home.body]).toEqual([200, 'ok GET /'])
+    for (const p of ['/dsh-workspace/m', '/dsh-workspace/m/', '/dsh-workspace/m/index.html']) {
+      const r = await http(port, 'GET', p, phone)
+      expect([r.status, r.headers.location]).toEqual([302, '/'])
+    }
+    // 端口转发与静态资源不受影响
+    expect((await http(port, 'GET', '/dsh-workspace/m/fwd/5173/', phone)).status).toBe(200)
+    expect(JSON.parse((await http(port, 'GET', LAN_WHOAMI_PATH, { cookie })).body)).toEqual({ proxied: true, mobileUi: false })
+    // 落盘后重新读取仍是关闭
+    expect(new LanStore(() => dir, fileProtector).get().config.mobileUi).toBe(false)
+
+    await lan.handle({ op: 'save', localKey: lan.localKey, patch: { mobileUi: true } })
+    expect((await http(port, 'GET', '/', phone)).headers.location).toBe('/dsh-workspace/m/')
+  })
+
   it('端口被占用：状态为 error 并给出原因', async () => {
     const blocker = createServer()
     await new Promise<void>((r) => blocker.listen(port, '127.0.0.1', () => r()))
@@ -257,6 +293,11 @@ describe('局域网访问工具函数', () => {
     expect(x.subjectAltName).toContain('IP Address:192.168.1.20')
     expect(x.checkIssued(x)).toBe(true)
     expect(x.verify(x.publicKey)).toBe(true)
+  })
+
+  it('旧配置没有 mobileUi 字段时默认开启', () => {
+    expect(normalizeConfig({ enabled: true }).mobileUi).toBe(true)
+    expect(normalizeConfig({ mobileUi: false }).mobileUi).toBe(false)
   })
 
   it('scrypt 哈希校验', () => {

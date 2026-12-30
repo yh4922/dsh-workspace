@@ -38,6 +38,7 @@ import { LanStore } from './lan/store.js'
 import { createWhoamiHandler } from './lan/local-route.js'
 import { LAN_WHOAMI_PATH } from './wire/lan.js'
 import { InstructionsMirror, mountInstructionsMirror } from './workspace/instructions-mirror.js'
+import { adaptWorkspaceRegistry } from './workspace/host-registry.js'
 import { privateEnvPromptText, resolvePrivateEnv } from './secrets/private-env.js'
 import { LocalEnvCarrier, type ShellEnvLike } from './secrets/local-env.js'
 
@@ -358,7 +359,9 @@ export function apply(ctx: Context, config: PluginConfig): void {
   for (const name of ['workspaceRegistry', 'llm', 'sessionTitle', 'sessionQuery', 'agentDefaultModel'] as const) {
     inject([name], (sub) => {
       sub.effect(() => {
-        ;(memory.refs as Record<string, unknown>)[name] = (sub as unknown as Record<string, unknown>)[name]
+        const service = (sub as unknown as Record<string, unknown>)[name]
+        // DSH 0.4.0 起工作区实体没有 path：统一经适配层读取（见 workspace/host-registry.ts）。
+        ;(memory.refs as Record<string, unknown>)[name] = name === 'workspaceRegistry' ? adaptWorkspaceRegistry(service) : service
         return () => {
           delete (memory.refs as Record<string, unknown>)[name]
         }

@@ -117,10 +117,11 @@ interface OpenInAppRemote {
  * 这个异常发生在文件树的 useEffect 里（本机会话探测 open-in-app），被宿主插槽错误边界吞掉后整个标签变成空白。
  * ctx.get 不受 inject 约束，取不到返回 undefined；再包一层 try，任何形状变化都只降级为「不可用」。
  * 新接口优先：0.3 宿主没有 session 上的旧方法；0.2.x 宿主没有 desktopFiles，才落到旧接口。
+ * DSH 0.4.0 起关联服务键名用「:」（remote:desktopFiles），旧的「.」只是过渡兼容、后续会移除；0.3.x 只认「.」，两种都试。
  */
 function openInAppRemote(): OpenInAppRemote | undefined {
   try {
-    const d = get<DesktopFilesRemote>('remote.desktopFiles')
+    const d = get<DesktopFilesRemote>('remote:desktopFiles') ?? get<DesktopFilesRemote>('remote.desktopFiles')
     if (d !== undefined && typeof d.open === 'function') {
       const open = d.open.bind(d)
       return { canOpen: typeof d.canOpen === 'function' ? d.canOpen.bind(d) : undefined, open }

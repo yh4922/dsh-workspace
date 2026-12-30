@@ -29,6 +29,18 @@ function cordisLike(session: unknown, desktopFiles?: unknown) {
 afterEach(() => setSidebarHost(undefined))
 
 describe('openInAppAvailable', () => {
+  it('0.4+：关联服务键名用冒号（remote:desktopFiles）', async () => {
+    const calls: unknown[] = []
+    const desktopFiles = {
+      canOpen: async () => ({ ok: true, value: true }),
+      open: async (req: unknown) => (calls.push(req), { ok: true })
+    }
+    setSidebarHost({ get: (name: string) => (name === 'remote:desktopFiles' ? desktopFiles : undefined) })
+    await expect(openInAppAvailable()).resolves.toBe(true)
+    await expect(openInApp('C:\\a.txt')).resolves.toBe(true)
+    expect(calls).toEqual([{ path: 'C:\\a.txt' }])
+  })
+
   it('0.3+：优先 remote.desktopFiles 的 canOpen / open，不碰旧的 session 方法', async () => {
     const calls: unknown[] = []
     const legacy: unknown[] = []
